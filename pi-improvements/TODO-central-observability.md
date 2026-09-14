@@ -1,6 +1,9 @@
 # TODO: SD-Card, Journal, Health, and Wi-Fi Client Work
 
-Status: implementation backlog. This checklist is scoped to `OGM_slave_pi`.
+Status: implementation backlog, refreshed 2026-09-14 against Pi main `8d7a57f`.
+The named SD/Wi-Fi scripts are unchanged since the original plan. This remains
+client work; host monitoring, `ogm_health` publishing and System Info already
+exist in PIO main `ed97bce4` and must be extended rather than duplicated.
 
 Cross-repository source of truth:
 `OpenGameMaster_pio/docs/rpi-observability-implementation-plan.md` on the
@@ -29,6 +32,9 @@ coordinated observability task branch.
 
 ## Structured central collection
 
+- [ ] Consume an approved generated fleet/enrolment binding from the current
+      assembled stack; do not create a USB runtime or a ThingsBoard identity.
+- [ ] Preserve private identity material without distributing TB tokens to Pis.
 - [ ] Replace the basic `ForwardToSyslog`/`imuxsock` projection with a reviewed
       rsyslog `imjournal` input and bounded TCP forward action.
 - [ ] Whitelist stable device ID, hostname, device/receive time, boot ID,
@@ -50,6 +56,11 @@ coordinated observability task branch.
 ## Lightweight health producer
 
 - [ ] Add a versioned `ogm-health` command with bounded `--status-json` output.
+- [ ] Match existing health names/units where appropriate and carry actual
+      sample time, boot/source epoch and freshness; do not label stale samples
+      with a fresh send timestamp.
+- [ ] Define compatibility with the existing `ogm_health` snapshot/publisher
+      extension and its global/per-device key and byte budgets.
 - [ ] Add systemd service/timer units at a low configurable cadence.
 - [ ] Emit through journald so health uses the same bounded forwarding path.
 - [ ] Collect uptime/boot ID, OverlayFS/boot/maintenance state, service/socket/app
@@ -58,6 +69,11 @@ coordinated observability task branch.
       collector reachability.
 - [ ] Treat missing platform-specific metrics as unavailable, not healthy zero.
 - [ ] Avoid persistent writes per sample.
+- [ ] Keep health independent of the central log DB; receiver snapshot and
+      host publication continue to use the existing bounded health pipeline.
+- [ ] Preserve separately installed `ups-shutdown` services and GPIO ownership;
+      optionally read bounded status, without changing UPS behavior or adding
+      UPS installation to this scope.
 - [ ] Add fixture-root tests for Pi model/OS variants and missing interfaces.
 
 ## Harden `wifi-stability.sh`
@@ -89,6 +105,10 @@ coordinated observability task branch.
 
 ## Tests and documentation
 
+- [ ] Verify client enrolment, boot/replay/clock-skew handling and approved
+      ThingsBoard child identity through the existing authenticated console.
+- [ ] Snapshot mutable OverlayFS data before any reboot that would discard it;
+      preserve maintenance ownership and coordinate with the deployer transaction.
 - [ ] Shell syntax/static checks for every changed script.
 - [ ] Fixture-root tests for maintenance ownership, writable/protected states,
       collection enable/disable/leave, config idempotence, and rollback.
