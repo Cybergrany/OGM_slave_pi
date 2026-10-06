@@ -19,5 +19,9 @@ app_config_version: 2
 modbus_log_every_failure: false
 # Set true to log every received Modbus request frame (very verbose).
 modbus_show_all_frames: false
+# Temporary bounded latency/parser recorder; disable and restart after capture.
+modbus_capture: false
+# Diagnostic threshold only: does not alter Modbus timing or retries.
+modbus_capture_slow_ms: 4.0
 # Child app processes supervised by ogm_pi, keyed by app name.
 apps: {}

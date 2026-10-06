@@ -25,6 +25,7 @@ from .pinmap import PinMap, PinRecord
 from .store import RegisterStore
 from .rtu_framing import RtuFramer, crc16
 from .ogm_rtu_shapes import FRAMING_ONLY_FUNCTIONS, request_length as ogm_request_length
+from .modbus_capture import ModbusCapture
 
 LOGGER = logging.getLogger(__name__)
 
@@ -318,6 +319,7 @@ class LibModbusAdapter:
         totals: Dict[str, int],
         show_all_frames: bool = False,
         log_every_recoverable_error: bool = False,
+        capture=None,
     ) -> None:
         self._serial = serial
         self._serial_target = os.path.realpath(serial)
@@ -329,8 +331,12 @@ class LibModbusAdapter:
         self._connect_baud = self._requested_baud
         self._using_custom_baud = False
         self._fd = -1
-        self._show_all_frames = bool(show_all_frames)
-        self._framer = RtuFramer(slave_address, custom_requests=(ogm_request_length,))
+        self._show_all_frames = bool(show_all_frames) and capture is None
+        self._capture = capture
+        self._capture_accepted_ns = 0
+        self._capture_read_ns = 0
+        self._framer = RtuFramer(slave_address, custom_requests=(ogm_request_length,),
+                                 capture=capture.parser if capture is not None else None)
         self._rx_stats_log_at = float("-inf")
         self._rx_stats_logged_faults = ()
         self._suppress_reply = False
@@ -798,10 +804,12 @@ class LibModbusAdapter:
         self._rx_stats_logged_faults = faults
 
     def _read_serial(self, timeout: float) -> bool:
+        wait_started = time.monotonic_ns() if self._capture is not None else 0
         try:
             readable, _, _ = select.select([self._fd], [], [], timeout)
             if not readable:
                 return False
+            read_started = time.monotonic_ns() if self._capture is not None else 0
             chunk = os.read(self._fd, _RX_READ_CHUNK_MAX)
         except OSError as exc:
             self._raise_posix_error("receive", exc)
@@ -810,6 +818,9 @@ class LibModbusAdapter:
                 "serial receive returned EOF", fatal=True,
                 operation="receive", errno_code=0,
             )
+        if self._capture is not None:
+            self._capture_read_ns = time.monotonic_ns()
+            self._capture.raw(chunk, wait_started, read_started)
         self._framer.feed(chunk)
         return True
 
@@ -834,7 +845,10 @@ class LibModbusAdapter:
         self._suppress_reply = False
         while True:
             frame = self._framer.pop()
-            self._log_rx_stats()
+            if self._capture is None:
+                self._log_rx_stats()
+            else:
+                self._capture.heartbeat(self._framer.stats)
             if frame is not None:
                 if frame[1] in FRAMING_ONLY_FUNCTIONS:
                     self._framer.stats["rx_custom_ignored"] += 1
@@ -844,12 +858,17 @@ class LibModbusAdapter:
                 # frame is enough to make this unicast unsafe to answer.
                 if frame[0] != 0 and self._read_serial(0):
                     self._framer.stats["rx_stale_local"] += 1
+                    if self._capture is not None:
+                        self._capture.parser("rx_stale_kernel", frame, len(self._framer.buffer))
                     continue
                 self._suppress_reply = frame[0] == 0
                 if self._suppress_reply:
                     self._framer.stats["rx_broadcasts"] += 1
                 ctypes.memmove(ctypes.addressof(self._request), frame, len(frame))
                 self._framer.stats["rx_ok"] += 1
+                if self._capture is not None:
+                    self._capture_accepted_ns = time.monotonic_ns()
+                    self._capture.record("accepted", request=frame)
                 if self._show_all_frames:
                     LOGGER.info("Modbus RX frame len=%d bytes: %s", len(frame), frame.hex(" "))
                 return len(frame), frame
@@ -859,15 +878,16 @@ class LibModbusAdapter:
             if not self._read_serial(_RX_IDLE_PARTIAL_TIMEOUT_S):
                 self._framer.idle()
 
-    def reply(self, request_len: int) -> None:
+    def reply(self, request_len: int) -> int:
         """Reply to the last request using current libmodbus mapping values."""
         if self._ctx is None or self._mapping is None:
             raise RuntimeError("libmodbus adapter is not initialized")
         if self._suppress_reply:
-            return
+            return 0
         rc = self._lib.modbus_reply(self._ctx, self._request, int(request_len), self._mapping)
         if rc == -1:
             self._raise_modbus_error("reply")
+        return rc
 
     def interrupt(self) -> None:
         """Interrupt a blocking receive by closing the RTU context descriptor."""
@@ -965,6 +985,8 @@ class LibModbusBackend(ModbusBackend):
         error_handler: Optional[Callable[[Exception], None]] = None,
         log_every_recoverable_error: bool = False,
         show_all_frames: bool = False,
+        capture_enabled: bool = False,
+        capture_slow_ms: float = 4.0,
     ) -> None:
         self._store = store
         self._pinmap = pinmap
@@ -984,6 +1006,7 @@ class LibModbusBackend(ModbusBackend):
         self._log_every_recoverable_error = bool(log_every_recoverable_error)
         self._recoverable_error_count: Optional[int] = 0 if self._log_every_recoverable_error else None
         self._show_all_frames = bool(show_all_frames)
+        self._capture = ModbusCapture(slave_address, capture_slow_ms) if capture_enabled else None
 
     def start(self) -> None:
         totals = {
@@ -1003,6 +1026,7 @@ class LibModbusBackend(ModbusBackend):
             totals,
             show_all_frames=self._show_all_frames,
             log_every_recoverable_error=self._log_every_recoverable_error,
+            capture=self._capture,
         )
 
         initial = self._store.snapshot_tables()
@@ -1013,6 +1037,8 @@ class LibModbusBackend(ModbusBackend):
         # Flush any startup writes from the store; initial mapping now reflects state.
         self._store.consume_dirty_updates()
 
+        if self._capture is not None:
+            self._capture.start()
         self._thread = threading.Thread(target=self._serve_loop, name="ogm_modbus", daemon=True)
         self._thread.start()
         LOGGER.info("Modbus RTU backend started on %s (addr=%s)", self._serial, self._slave_address)
@@ -1025,6 +1051,8 @@ class LibModbusBackend(ModbusBackend):
             self._thread.join(timeout=2.0)
         if self._adapter is not None:
             self._adapter.close()
+        if self._capture is not None:
+            self._capture.stop()
 
     def _sync_store_to_mapping(self) -> None:
         if self._adapter is None:
@@ -1110,15 +1138,27 @@ class LibModbusBackend(ModbusBackend):
 
                 # Bring libmodbus mapping up to date right before replying.
                 self._sync_store_to_mapping()
-
-                self._adapter.reply(req_len)
+                reply_start = time.monotonic_ns() if self._capture is not None else 0
+                if self._capture is not None:
+                    self._capture.record("reply_start", request=request, sync_end_ns=reply_start)
+                result = self._adapter.reply(req_len)
+                reply_end = time.monotonic_ns() if self._capture is not None else 0
                 self._apply_master_write_updates(request)
+                if self._capture is not None:
+                    self._capture.transaction(request, self._adapter._capture_read_ns,
+                                              self._adapter._capture_accepted_ns,
+                                              reply_start, reply_start, reply_end,
+                                              time.monotonic_ns(), result)
 
             except ModbusBackendError as exc:
+                if self._capture is not None:
+                    self._capture.record("backend_error", operation=exc.operation, errno=exc.errno_code)
+                    self._capture.trigger("backend_error")
                 if self._stop_event.is_set() and (exc.errno_code in _STOP_INTERRUPT_ERRNOS):
                     break
                 if not exc.fatal:
-                    self._log_recoverable_error(exc)
+                    if self._capture is None:
+                        self._log_recoverable_error(exc)
                     continue
                 self._handle_fatal_error(exc)
                 break
@@ -1142,6 +1182,8 @@ def create_backend(
     error_handler: Optional[Callable[[Exception], None]] = None,
     log_every_recoverable_error: bool = False,
     show_all_frames: bool = False,
+    capture_enabled: bool = False,
+    capture_slow_ms: float = 4.0,
 ) -> ModbusBackend:
     """Factory for the Modbus backend (null backend when disabled)."""
     if disabled:
@@ -1159,4 +1201,6 @@ def create_backend(
         error_handler=error_handler,
         log_every_recoverable_error=log_every_recoverable_error,
         show_all_frames=show_all_frames,
+        capture_enabled=capture_enabled,
+        capture_slow_ms=capture_slow_ms,
     )

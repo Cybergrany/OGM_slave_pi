@@ -63,6 +63,8 @@ DEFAULT_SETTINGS = {
     "modbus_fail_open": False,
     "modbus_log_every_failure": False,
     "modbus_show_all_frames": False,
+    "modbus_capture": False,
+    "modbus_capture_slow_ms": 4.0,
     "app_config_version": APP_CONFIG_VERSION,
     "apps": {},
 }
@@ -615,6 +617,7 @@ def main() -> int:
     settings["modbus_log_every_failure"] = modbus_log_every_failure
     modbus_show_all_frames = as_bool(settings.get("modbus_show_all_frames", False), default=False)
     settings["modbus_show_all_frames"] = modbus_show_all_frames
+    modbus_capture = as_bool(settings.get("modbus_capture", False), default=False)
     failure_log = resolve_failure_log_path(settings)
     crash_dump_dir = resolve_crash_dump_dir(settings)
     configure_logging(str(settings.get("log_level", "INFO")), failure_log=failure_log)
@@ -627,9 +630,9 @@ def main() -> int:
         LOGGER.info("Crash dump directory: %s", crash_dump_dir)
     else:
         LOGGER.warning("No writable crash dump directory found.")
-    if modbus_log_every_failure:
+    if modbus_log_every_failure and not modbus_capture:
         LOGGER.warning("Modbus per-failure logging enabled via ogm_pi.yaml (modbus_log_every_failure=true).")
-    if modbus_show_all_frames:
+    if modbus_show_all_frames and not modbus_capture:
         LOGGER.warning("Modbus per-frame logging enabled via ogm_pi.yaml (modbus_show_all_frames=true).")
 
     if not settings.get("pinmap"):
@@ -759,6 +762,8 @@ def main() -> int:
         error_handler=on_modbus_error,
         log_every_recoverable_error=modbus_log_every_failure,
         show_all_frames=modbus_show_all_frames,
+        capture_enabled=modbus_capture,
+        capture_slow_ms=float(settings.get("modbus_capture_slow_ms", 4.0)),
     )
 
     # Start IPC serving early so local health checks remain responsive even if

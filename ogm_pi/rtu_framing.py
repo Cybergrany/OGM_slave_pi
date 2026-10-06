@@ -121,12 +121,13 @@ def _length(data: bytes, standard: LengthFn, extensions: tuple[LengthFn, ...]) -
 
 class RtuFramer:
     def __init__(self, address: int, *, custom_requests: tuple[LengthFn, ...] = (),
-                 custom_responses: tuple[LengthFn, ...] = ()) -> None:
+                 custom_responses: tuple[LengthFn, ...] = (), capture=None) -> None:
         self.address = address
         self.custom_requests = custom_requests
         self.custom_responses = custom_responses
         self.buffer = bytearray()
         self.discarding = False
+        self.capture = capture
         self.stats = dict.fromkeys((
             "rx_ok", "rx_foreign_frames", "rx_broadcasts", "rx_custom_ignored",
             "rx_crc_bad", "rx_len_reject", "rx_unknown", "rx_stale_local",
@@ -143,6 +144,8 @@ class RtuFramer:
             self.buffer.extend(chunk)
 
     def _discard(self, reason: str) -> None:
+        if self.capture is not None:
+            self.capture(reason, self.buffer, len(self.buffer))
         self.stats[reason] += 1
         self.stats["rx_resync_bytes"] += len(self.buffer)
         self.buffer.clear()
@@ -152,6 +155,8 @@ class RtuFramer:
         """Called only after the serial reader observes its recovery idle period."""
         if self.buffer:
             self._discard("rx_partial_timeout_drops")
+        if self.discarding and self.capture is not None:
+            self.capture("recovery_end", b"", 0)
         self.discarding = False
 
     def pop(self) -> bytes | None:
@@ -186,6 +191,8 @@ class RtuFramer:
                 # Later bus traffic means the master may have moved on. Do not
                 # mutate registers or send an unmatchable late response.
                 self.stats["rx_stale_local"] += 1
+                if self.capture is not None:
+                    self.capture("rx_stale_local", frame, len(self.buffer))
                 continue
             return frame
         return None

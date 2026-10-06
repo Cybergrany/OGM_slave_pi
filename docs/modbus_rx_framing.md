@@ -98,6 +98,83 @@ Pi `BOARD_STATS` error/overflow registers remain unchanged and currently contain
 placeholder zeros. Use the local recovery summaries and same-board master
 failures for validation; zero BOARD_STATS errors are not parser-health evidence.
 
+## Temporary transaction capture
+
+The recorder is **disabled by default**. After deploying this revision, set these
+keys in `/etc/ogm_pi/ogm_pi.yaml` on each audio Pi:
+
+```yaml
+modbus_capture: true
+modbus_capture_slow_ms: 4.0
+log_level: INFO
+modbus_show_all_frames: false
+modbus_log_every_failure: false
+```
+
+`slow_ms` is a diagnostic trigger, not a changed Modbus timeout. Use the deployed
+master's actual response budget. No register/protocol changes are involved.
+Restart outside gameplay; this restarts supervised apps as well as Modbus:
+
+```sh
+sudo systemctl restart ogm_pi.service
+sudo journalctl -u ogm_pi.service -n 80 --no-pager
+```
+
+Look for `ModbusCapture enabled version=1 address=41` (or 42). Every 15 seconds,
+a `ModbusCapture summary` with `reason=health` includes parser counters, recorder
+counters, clock anchors, and lifetime maximum timing values. The slowest local
+transaction in that interval is included even when no threshold was exceeded.
+This provides positive evidence that the correct recorder is running and seeing
+requests. A stopped/blocked receive loop can also stop these heartbeats.
+
+For parser loss, backend error, or a slow transaction, the recorder snapshots at
+most 24 recent events, at most once every five seconds. The ring holds 64 events;
+each raw RX chunk retains its first 256 bytes plus original size/truncation flag.
+The reporter queue holds two batches. Formatting and journal output happen on
+the `ogm_modbus_capture` thread, never in the receive/reply thread. Existing
+synchronous per-frame, parser-recovery and recoverable-error logs are suppressed
+while capture is enabled; their capture events/counters replace them. Fatal
+error reporting remains active.
+
+Capture events include raw userspace RX chunks and select/read timestamps,
+accepted request bytes, discarded candidates/reasons, recovery exit, store-sync
+completion/reply start, reply completion/result, and post-reply processing end.
+Each event has a monotonic timestamp/sequence; summaries have wall/monotonic
+anchors and a batch ID (`mono_ns`) matching their event lines. Byte fields are
+hexadecimal. `result` is libmodbus's returned byte count, not proof of wire TX.
+
+`read_to_reply_ns` runs from the last successful userspace read to reply return.
+It includes parsing and register synchronization; `service_ns` starts at local
+request acceptance. Separate reply start/end and post-reply end locate delays.
+The select wait is recorded separately and includes legitimate idle waiting.
+These measurements cannot see delay before the OS delivers bytes; they are not
+UART timestamps or proof of a physical four-millisecond turnaround. A late
+userspace measurement is useful evidence; a fast one does not exonerate the Pi.
+
+`ring_overwrites` counts normal bounded history eviction; `batches_dropped`
+counts snapshots rejected when the reporter queue is full; `trigger_suppressed`
+counts rate-limited triggers. This is a sampled recorder, not a lossless trace.
+High bus traffic can evict useful preceding context. Logging still consumes CPU
+on the reporter thread, so retain a passive wire capture if exact timing matters.
+
+Export the complete run on each Pi (replace the UTC bounds):
+
+```sh
+sudo journalctl -u ogm_pi.service --utc \
+  --since '2026-10-06 12:00:00 UTC' --until '2026-10-06 12:25:00 UTC' \
+  -o short-iso-precise --no-pager > "$HOME/audio-capture-$(hostname).log"
+```
+
+Capture the master's `PiMbusCapture` messages at the same time. Its build uses
+`MBUS_PI_CAPTURE=1` and `MBUS_DETAILED_METRICS=1` in the paired OpenGameMaster
+branch. Match unit/function/register/count and request ordering; RTU has no
+transaction ID and identical repeated reads can be ambiguous. Preserve clock
+anchors and mark ambiguous matches instead of treating wall timestamps as exact.
+
+To disable, set **`modbus_capture: false`** and restart the service outside a
+game. No recorder ring or reporter thread is allocated when disabled. Remove the
+two diagnostic master build flags and rebuild/reflash to remove master capture.
+
 ## Validation and rollout
 
 From the repository root:
