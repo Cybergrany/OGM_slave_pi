@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import queue
+import select
 import socket
 import struct
 import threading
@@ -312,8 +313,7 @@ class IPCServer:
     def _handle_client(self, conn: socket.socket) -> None:
         """Handle a single client connection (one request per line)."""
         peer_app_name = self._peer_app_name(conn)
-        with conn:
-            fileobj = conn.makefile("rb")
+        with conn, conn.makefile("rb") as fileobj:
             for raw in fileobj:
                 line = raw.strip()
                 if not line:
@@ -449,14 +449,17 @@ class IPCServer:
         }
         if request_id is not None:
             ack["id"] = request_id
-        conn.sendall(json.dumps(ack).encode("utf-8") + b"\n")
-
         try:
+            conn.sendall(json.dumps(ack).encode("utf-8") + b"\n")
+            # A subscriber may half-close its request side and keep reading.
+            # poll always reports a full hangup or error, even with no events requested.
+            peer = select.poll()
+            peer.register(conn, 0)
             while not self._stop_event.is_set():
                 try:
                     event = subscriber.queue.get(timeout=1.0)
                 except queue.Empty:
-                    if subscriber.closed:
+                    if subscriber.closed or peer.poll(0):
                         break
                     continue
                 conn.sendall(json.dumps(event).encode("utf-8") + b"\n")

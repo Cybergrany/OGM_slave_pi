@@ -1,7 +1,9 @@
 import json
 import queue
+import socket
 import threading
 import unittest
+from unittest.mock import Mock
 
 from ogm_pi.ipc_server import AppAccess, AppAccessPolicy, IPCServer, PEER_APP_REQUEST_KEY, Subscriber
 from ogm_pi.pinmap import PinMap, PinRecord, RegSpan
@@ -66,43 +68,65 @@ def make_server(*, event_log_max: int = 8, subscriber_queue_max: int = 8) -> IPC
     )
 
 
-class FakeConn:
-    def __init__(self) -> None:
-        self.lines: "queue.Queue[bytes]" = queue.Queue()
-
-    def sendall(self, data: bytes) -> None:
-        self.lines.put(data)
-
-    def close(self) -> None:
-        pass
-
-
-def read_json(conn: FakeConn) -> dict:
-    try:
-        raw = conn.lines.get(timeout=1.0)
-    except queue.Empty as exc:
-        raise AssertionError("expected JSON line, got timeout") from exc
-    return json.loads(raw.decode("utf-8"))
+def read_json(conn) -> dict:
+    return json.loads(conn.readline())
 
 
 class SubscribeHarness:
     def __init__(self, server: IPCServer, request: dict) -> None:
         self.server = server
-        self.conn = FakeConn()
+        endpoint, self.peer = socket.socketpair()
+        self.peer.settimeout(2)
+        self.conn = self.peer.makefile("rb")
         self.thread = threading.Thread(
-            target=server._handle_subscribe,
-            args=(self.conn, request),
+            target=server._handle_client,
+            args=(endpoint,),
             daemon=True,
         )
         self.thread.start()
+        self.peer.sendall(json.dumps({"cmd": "subscribe", **request}).encode() + b"\n")
 
     def close(self) -> None:
         self.conn.close()
+        self.peer.close()
         self.server.stop()
         self.thread.join(timeout=1.5)
 
 
 class IPCServerEventStreamTest(unittest.TestCase):
+    def test_idle_subscriber_releases_worker_after_peer_closes(self) -> None:
+        server = make_server()
+        harness = SubscribeHarness(server, {})
+        try:
+            self.assertTrue(read_json(harness.conn)["subscribed"])
+            harness.conn.close()
+            harness.peer.close()
+            harness.thread.join(timeout=2.5)
+            self.assertFalse(harness.thread.is_alive())
+            self.assertEqual(server._subscribers, [])
+        finally:
+            harness.close()
+
+    def test_half_closed_subscriber_can_still_receive_events_after_idle_check(self) -> None:
+        server = make_server()
+        harness = SubscribeHarness(server, {"events": ["board_reset"]})
+        try:
+            self.assertTrue(read_json(harness.conn)["subscribed"])
+            harness.peer.shutdown(socket.SHUT_WR)
+            harness.thread.join(timeout=1.2)
+            server.publish_events([{"event": "board_reset"}])
+            self.assertEqual(read_json(harness.conn)["event"], "board_reset")
+        finally:
+            harness.close()
+
+    def test_peer_gone_during_ack_releases_registered_subscriber(self) -> None:
+        server = make_server()
+        endpoint, peer = socket.socketpair()
+        peer.close()
+        with endpoint:
+            server._handle_subscribe(endpoint, {"cmd": "subscribe"})
+        self.assertEqual(server._subscribers, [])
+
     def test_app_reload_passes_optional_app_name(self) -> None:
         server = make_server()
         seen: list[str | None] = []
@@ -337,7 +361,7 @@ class IPCServerEventStreamTest(unittest.TestCase):
 
     def test_subscriber_overflow_reports_terminal_error(self) -> None:
         sub = Subscriber(
-            conn=FakeConn(),
+            conn=Mock(spec=socket.socket),
             events={"change"},
             types={"holding_regs"},
             names=None,
