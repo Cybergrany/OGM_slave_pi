@@ -1,0 +1,12 @@
+{
+  "buttons": {
+    "up": "zoom_in",
+    "down": "zoom_out",
+    "left": "tilt_left",
+    "right": "tilt_right"
+  },
+  "pair_count": 6,
+  "layout_seed": 321,
+  "OFF_SEED": 85,
+  "grace_px": 20
+}

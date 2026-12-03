@@ -10,6 +10,7 @@ from .board import PreviewBoard
 
 
 DIRECTIONS = ("up", "down", "left", "right")
+EXAMPLE_ROUND = Path(__file__).with_name("target_alignment_round.json")
 
 
 def axis_bits(negative, positive):
@@ -43,8 +44,17 @@ def load_app(directory: Path):
     return manifest, runtime, registry
 
 
+def load_alignment_round(path, profile):
+    from pizza_runtime.alignment_registers import RoundSettings
+    from pizza_modes.alignment_field import AlignmentField
+
+    settings = RoundSettings.from_document(json.loads(path.read_text(encoding="utf-8")))
+    field = AlignmentField(profile, settings)
+    return settings, field
+
+
 class PizzaSession:
-    def __init__(self, directory, config_path, pinmap_path, mode, seed):
+    def __init__(self, directory, config_path, pinmap_path, mode, seed, round_path=None, production_timing=False):
         manifest, self.app, self.registry = load_app(directory)
         parsed = json.loads(config_path.read_text(encoding="utf-8"))
         if not isinstance(parsed, dict):
@@ -61,9 +71,14 @@ class PizzaSession:
             handle_by_name=self.board.handles, ipc=self.board,
         )
         self.seed = seed
+        self.round_path = round_path or EXAMPLE_ROUND
+        self.production_timing = production_timing
+        self.held_keys = set()
+        self.latch_until = {}
+        self.last_error = ""
         self.router = self.app.DirectionalInputRouter()
         self.app.seed_register_defaults(self.state)
-        self.board.write("active_scene", self.mode_id(mode))
+        self.select_mode(self.mode_id(mode))
         # A simulated master enables play on the shipped right profile, which boots with the sight off.
         self.board.write("crosshair_enabled", True)
         if "missile_round_seed" in self.board.handles:
@@ -84,11 +99,33 @@ class PizzaSession:
         ids = sorted(self.registry.specs)
         active, _known = self.registry.resolve(self.board.read("active_scene"))
         current = ids.index(active)
-        self.board.write("active_scene", ids[(current + 1) % len(ids)])
+        self.select_mode(ids[(current + 1) % len(ids)])
+
+    def select_mode(self, scene):
+        if self.registry.specs[scene].name == "target_alignment":
+            if "alignment_round_id" not in self.board.handles:
+                raise ValueError("This pinmap has no complete target alignment register block")
+            if self.board.read("alignment_round_id") == 0:
+                self.load_round()
+        self.board.write("active_scene", scene)
+        self.last_error = ""
+
+    def load_round(self):
+        try:
+            settings, _field = load_alignment_round(self.round_path, self.state.cfg)
+        except (ValueError, OSError) as exc:
+            raise ValueError(f"{self.round_path}: {exc}") from exc
+        for name, value in settings.register_values().items():
+            self.board.write(name, value)
+        generation = self.board.read("alignment_round_id") % 65535 + 1
+        self.board.write("alignment_round_id", generation)
+        self.last_error = ""
 
     def reset_board(self, now):
         scene = self.state.cfg["reset_scene"]
         self.board.reset()
+        self.release_keys()
+        self.last_error = ""
         self.app.seed_register_defaults(self.state, scene_override=scene)
         self.state.controls.update(self.board.snapshot())
         self.host.reset_all(scene, self.state, now)
@@ -96,12 +133,29 @@ class PizzaSession:
         self.state.requested_scene = scene
 
     def replay_round(self):
+        current, _ = self.registry.resolve(self.board.read("active_scene"))
+        if self.registry.specs[current].name == "target_alignment":
+            self.load_round()
+            return
         scene = self.mode_id("missile_silo")
         self.board.write("missile_round_seed", self.seed)
         self.board.write("active_scene", scene)
         self.board.write("missile_round_id", (self.board.read("missile_round_id") + 1) & 0xFFFF)
 
-    def apply_keys(self, held):
+    def release_keys(self):
+        self.held_keys.clear()
+        self.latch_until.clear()
+
+    def apply_keys(self, held, now):
+        if self.production_timing:
+            for direction in held - self.held_keys:
+                # The physical Pi retains a reported rising edge for 800 ms.
+                # A second tap before release does not restart that latch.
+                if now >= self.latch_until.get(direction, 0):
+                    self.latch_until[direction] = now + 0.8
+            self.held_keys = set(held)
+            held = held | {d for d, end in self.latch_until.items() if now < end}
+
         manual = bool(self.board.read("manual_control"))
         for direction in DIRECTIONS:
             self.board.write(f"button_{direction}", manual and direction in held)
@@ -114,7 +168,7 @@ class PizzaSession:
                 self.board.write(direction, not manual and direction in held)
 
     def frame(self, renderer, dt, now, held):
-        self.apply_keys(held)
+        self.apply_keys(held, now)
         state = self.state
         state.controls.update(self.board.snapshot())
         state.requested_scene = self.app.resolve_scene(state)

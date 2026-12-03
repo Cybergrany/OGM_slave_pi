@@ -31,7 +31,7 @@ To playtest a new pizza mode, register it in that checkout's `pizza_modes` regis
 | Tab or 0–9 | Cycle through registered modes or select a registered scene ID. Release directions after a scene change. |
 | M | Toggle between the simulated master and the four local buttons. |
 | C / D | Toggle the globe sight or drift. Hold a target in the centre of the sight until the published target count falls. |
-| N | Launch a fresh Missile Silo round with the selected seed. Each replay writes the round ID last. |
+| N | In Target Alignment, reload the editable round file. In the other scenes, launch a Missile Silo round with the selected seed. |
 | R | Simulate board reset and apply the profile's reset scene and control defaults. |
 | Esc | Close the window. |
 
@@ -40,6 +40,26 @@ The preview loads `prod_config/right.json` by default. Launch enables the sight 
 Use `--surface left` for the other production profile or `--config PATH` for a tuning file. Relaunch to pick up source or configuration edits. With `--pinmap PATH`, the simulator resolves the manifest against an exported pizza child pinmap and validates its register spans. The default assigns local slots to the manifest's named controls. The terminal prints the selected app, configuration and board.
 
 The window scales the completed circular playfield. Resizing preserves game coordinates and hitboxes. Fonts, rasterisation and border glow are desktop approximations. The installed Pi is the reference for panel alignment, GLES output, input latency and frame pacing.
+
+## Play Target Alignment
+
+Run from the Pi checkout with a game checkout containing scene 4. The example uses Up and Down for zoom, Left and Right for tilt, and six pairs on the selected surface.
+
+```powershell
+$python = ".\tools\slave_pi_graphics\.venv\Scripts\python.exe"
+$round = ".\tools\slave_pi_graphics\target_alignment_round.json"
+& $python -m tools.slave_pi_graphics --app "..\OGM_The_Core" --round $round --surface right --button-timing production
+```
+
+Edit the JSON and press **N**. The preview validates the settings, writes them to the surface’s virtual registers and commits a new round ID. A malformed edit leaves the current round available to play. Change `pair_count` to request a different number of targets. The same `layout_seed` reproduces the field. Set `OFF_SEED` to 0 to exercise immediate completion or 100 to start every assigned axis at its safe limit. `grace_px` defaults to 20 in the example.
+
+Available button actions are `none`, `pan_up/down/left/right`, `tilt_up/down/left/right`, `rotate_cw`, `rotate_ccw`, `zoom_in` and `zoom_out`. Pair each pan, tilt and zoom axis with its opposite. A single rotation button wraps around. Production timing gives each simulated press the 800 ms minimum reported by the physical buttons. `M` switches between local buttons and the simulated master.
+
+To check the field on both production surfaces before play, run the validator. It uses the Pi’s placement, geometry and movement bounds, reports whether the starting pose is already within grace, and returns a failing exit code if either surface rejects the file.
+
+```powershell
+& $python -m tools.slave_pi_graphics --app "..\OGM_The_Core" --validate-round $round
+```
 
 ## Verify the preview
 

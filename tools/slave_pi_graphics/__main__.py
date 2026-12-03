@@ -1,12 +1,13 @@
 """Launch a pizza playtest window against a local game checkout."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import sys
 import time
 
-from .pizza import PizzaSession
+from .pizza import PizzaSession, load_alignment_round, load_app
 
 
 APP_PATH = Path("Defines/CustomSlaveDefines/slave_pi_apps/pizza_right")
@@ -20,9 +21,16 @@ def parse_args(argv=None):
     profile.add_argument("--surface", choices=("right", "left"), default="right", help="Production panel profile (default: right)")
     profile.add_argument("--config", type=Path, help="Use this pizza JSON config for the preview")
     parser.add_argument("--pinmap", type=Path, help="Exported pizza child pinmap (default: local slots from app.json)")
-    parser.add_argument("--mode", default="globe", help="Registered mode name or numeric scene ID (default: globe)")
+    parser.add_argument("--mode", help="Registered mode name or numeric scene ID (default: globe)")
     parser.add_argument("--seed", type=int, default=1234, help="Missile Silo course seed for launch and replay (default: 1234)")
+    rounds = parser.add_mutually_exclusive_group()
+    rounds.add_argument("--round", type=Path, help="Editable target alignment round JSON (N reloads it)")
+    rounds.add_argument("--validate-round", type=Path, help="Check a round against both production surfaces without opening a window")
+    parser.add_argument("--button-timing", choices=("direct", "production"), default="direct",
+                        help="Production emulates the pizza controller's 800 ms minimum press")
     args = parser.parse_args(argv)
+    if args.mode is None:
+        args.mode = "target_alignment" if args.round else "globe"
     if not 1 <= args.seed <= 65535:
         parser.error("--seed must be between 1 and 65535")
     return args
@@ -35,7 +43,7 @@ def handle_key(key, pg, session, now):
     elif pg.K_0 <= key <= pg.K_9:
         scene = key - pg.K_0
         if scene in session.registry.specs:
-            board.write("active_scene", scene)
+            session.select_mode(scene)
     elif key == pg.K_r:
         session.reset_board(now)
     elif key == pg.K_n:
@@ -55,6 +63,11 @@ def status_line(session):
         return (f"{source}    Status {board.read('missile_status')}    "
                 f"Progress {board.read('missile_progress') / 10:g}%    Impacts {board.read('missile_collision_count')}    "
                 f"Round {board.read('missile_active_round_id')}    Seed {board.read('missile_round_seed')}")
+    if mode_name == "target_alignment" and "alignment_status" in board.handles:
+        from pizza_runtime.alignment_registers import Status
+        published = Status(board.read("alignment_status"))
+        return (f"{source}    {published.name}    Round {board.read('alignment_ack_round_id')}    "
+                f"Pairs {board.read('alignment_pair_count')}    Seed {board.read('alignment_layout_seed')}")
     if mode_name == "globe":
         sight = "on" if board.read("crosshair_enabled") else "off"
         drift = "on" if board.read("globe_drift") else "off"
@@ -65,10 +78,11 @@ def status_line(session):
 def present(pg, screen, renderer, session, font):
     width, height = screen.get_size()
     screen.fill("#11161c")
+    replay = "N  reload round file" if session.host.mode.name == "target_alignment" else "N  replay seeded course"
     rows = (
         (f"{session.host.mode.name}    {status_line(session)}", "#ecf4fa"),
         ("Arrows  steer     Tab / 0-9  scene     M  input     C  sight     D  drift", "#acb9c3"),
-        ("N  replay seeded course     R  board reset     Esc  quit", "#acb9c3"),
+        (session.last_error or f"{replay}     R  board reset     Esc  quit", "#ffcb75" if session.last_error else "#acb9c3"),
     )
     line_height = font.get_linesize() + 3
     footer = len(rows) * line_height + 12
@@ -107,11 +121,16 @@ def run_window(pg, session, directory, config_path):
                         return
                     if event.type == pg.WINDOWFOCUSLOST:
                         held.clear()
+                        session.release_keys()
                     elif event.type == pg.KEYDOWN:
                         if event.key in arrows:
                             held.add(arrows[event.key])
                         elif not getattr(event, "repeat", False):
-                            handle_key(event.key, pg, session, now)
+                            try:
+                                handle_key(event.key, pg, session, now)
+                            except (ValueError, OSError) as exc:
+                                session.last_error = str(exc)
+                                print(session.last_error, file=sys.stderr, flush=True)
                     elif event.type == pg.KEYUP and event.key in arrows:
                         held.discard(arrows[event.key])
                 session.frame(renderer, now - last_frame, now, held)
@@ -124,6 +143,28 @@ def run_window(pg, session, directory, config_path):
         pg.quit()
 
 
+def validate_round(directory, path, extra_profile=None):
+    _, runtime, registry = load_app(directory)
+    if not any(spec.name == "target_alignment" for spec in registry.specs.values()):
+        raise ValueError(f"{directory} does not provide target_alignment")
+    profiles = [directory / "prod_config" / (side + ".json") for side in ("left", "right")]
+    if extra_profile is not None:
+        profiles.append(extra_profile)
+    valid = True
+    for profile in profiles:
+        try:
+            cfg = runtime.normalize_config(json.loads(profile.read_text(encoding="utf-8")), runtime.DEFAULT_CONFIG)
+            settings, field = load_alignment_round(path, cfg)
+            from pizza_modes.alignment_field import full_matching
+            covered = full_matching(field.contacts(field.centers()))
+            print(f"{profile.name}: valid, {settings.pair_count} pairs, seed {settings.layout_seed}, "
+                  f"OFF_SEED {settings.off_seed}, starts fully covered: {covered}")
+        except (ValueError, OSError) as exc:
+            print(f"{profile.name}: {path}: {exc}", file=sys.stderr)
+            valid = False
+    return 0 if valid else 1
+
+
 def main(argv=None):
     args = parse_args(argv)
     directory = args.app.expanduser().resolve()
@@ -132,10 +173,13 @@ def main(argv=None):
     config = args.config.resolve() if args.config else directory / "prod_config" / f"{args.surface}.json"
     os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
     try:
+        if args.validate_round is not None:
+            return validate_round(directory, args.validate_round, args.config)
         import pygame as pg
         if not getattr(pg, "IS_CE", False):
             raise RuntimeError("The preview requires pygame-ce. See the testbench README for setup.")
-        session = PizzaSession(directory, config, args.pinmap, args.mode, args.seed)
+        session = PizzaSession(directory, config, args.pinmap, args.mode, args.seed, args.round,
+                               production_timing=args.button_timing == "production")
         print(f"App: {directory}\nConfig: {config}\nBoard: {session.board.label}", flush=True)
         run_window(pg, session, directory, config)
     except Exception as exc:

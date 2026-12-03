@@ -42,6 +42,18 @@ class BoardTests(unittest.TestCase):
                 PreviewBoard(manifest, {"target_count": "holding_regs"}, path)
 
 
+    def test_legacy_export_omits_the_entire_optional_group(self):
+        manifest = {"pin_bindings": ["target_count", {"name": "new_a", "optional_group": "new"},
+                                     {"name": "new_b", "optional_group": "new"}]}
+        layout = {"totals": {"input_regs": 2}, "pins": [
+            {"name": "target_count", "input_regs": [0, 1]}, {"name": "new_b", "input_regs": [1, 1]}]}
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "map.json"
+            path.write_text(json.dumps(layout))
+            tables = dict.fromkeys(("target_count", "new_a", "new_b"), "input_regs")
+            self.assertEqual(set(PreviewBoard(manifest, tables, path).handles), {"target_count"})
+
+
 class PizzaPlayTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -110,6 +122,87 @@ class PizzaPlayTests(unittest.TestCase):
         self.assertEqual(s.state.active_scene, s.state.cfg["reset_scene"])
         self.assertEqual(b.read("crosshair_enabled"), int(s.state.cfg["crosshair_enabled"]))
         self.assertEqual(b.read("missile_active_round_id"), 0)
+
+    def test_alignment_round_file_replay_is_atomic_and_surfaces_are_independent(self):
+        if 4 not in self.session.registry.specs:
+            self.skipTest("selected game predates target alignment")
+        from .pizza import EXAMPLE_ROUND
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "round.json"
+            doc = json.loads(EXAMPLE_ROUND.read_text())
+            path.write_text(json.dumps(doc))
+            right = self.session
+            right.round_path = path
+            handle_key(pg.K_4, pg, right, self.now)
+            self.frame()
+            self.frame()
+            left = PizzaSession(APP, APP / "prod_config/left.json", None, "target_alignment", 1234, path)
+            left.host.prepare(self.renderer, left.state)
+            self.addCleanup(left.host.shutdown, self.renderer, left.state)
+            left.frame(self.renderer, 0.02, 0, set())
+            before = right.board.snapshot()
+            path.write_text("{")
+            with self.assertRaises(ValueError):
+                right.replay_round()
+            self.assertEqual(right.board.snapshot(), before)
+            doc.update(pair_count=3, OFF_SEED=0)
+            path.write_text(json.dumps(doc))
+            left.board.write("manual_control", True)
+            left.replay_round()
+            left.frame(self.renderer, 0.02, 0.02, {"up"})
+            self.assertEqual(left.board.read("alignment_status"), 4)
+            self.assertEqual(left.board.read("alignment_ack_round_id"), 2)
+            self.assertEqual(left.board.read("button_up"), 1)
+            self.assertEqual(right.board.read("alignment_pair_count"), 6)
+            self.assertEqual(right.board.read("alignment_ack_round_id"), 1)
+            self.assertEqual(right.board.read("alignment_status"), 2)
+            self.assertNotEqual(left.host.mode.field.mount, right.host.mode.field.mount)
+            left.reset_board(0.03)
+            self.assertEqual(left.board.read("alignment_status"), 0)
+            self.assertEqual(left.board.read("alignment_ack_round_id"), 0)
+
+    def test_alignment_round_clears_via_production_length_button_inputs(self):
+        if 4 not in self.session.registry.specs:
+            self.skipTest("selected game predates target alignment")
+        s = self.session
+        s.production_timing = True
+        handle_key(pg.K_4, pg, s, self.now)
+        self.frame()
+        self.frame()
+        field = s.host.mode.field
+        # First use remote directions, then switch to the simulated local buttons.
+        for index, axis in enumerate(field.axes):
+            if index:
+                handle_key(pg.K_m, pg, s, self.now)
+            initial = field.pose[axis]
+            button = next(b for b, a in zip(("up", "down", "left", "right"), field.settings.actions)
+                          if a.axis == axis and a.sign * initial < 0)
+            for _ in range(240):
+                self.frame(button)
+                if field.pose[axis] * initial <= 0 or s.board.read("alignment_status") == 4:
+                    break
+            else:
+                self.fail(f"button {button} never recovered axis {axis}")
+            self.frame()
+        for _ in range(80):
+            self.frame()
+        self.assertEqual(s.board.read("alignment_status"), 4)
+        self.assertEqual(s.board.read("alignment_ack_round_id"), 1)
+        self.assertFalse(s.host.mode.field.targets)
+
+    def test_production_timing_retains_a_short_press_then_releases(self):
+        s = self.session
+        s.production_timing = True
+        s.board.write("manual_control", True)
+        s.apply_keys({"left"}, 1)
+        s.apply_keys(set(), 1.79)
+        self.assertEqual(s.board.read("button_left"), 1)
+        s.apply_keys(set(), 1.81)
+        self.assertEqual(s.board.read("button_left"), 0)
+        s.apply_keys({"right"}, 2)
+        s.release_keys()
+        s.apply_keys(set(), 2.01)
+        self.assertEqual(s.board.read("button_right"), 0)
 
     def test_image_and_screensaver_render_different_centres(self):
         handle_key(pg.K_0, pg, self.session, self.now)

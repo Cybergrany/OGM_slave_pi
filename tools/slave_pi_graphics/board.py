@@ -27,8 +27,13 @@ def manifest_layout(names, tables):
 
 class PreviewBoard:
     def __init__(self, manifest, tables, pinmap_path: Path | None):
-        names = [entry if isinstance(entry, str) else entry["name"] for entry in manifest["pin_bindings"]]
+        entries = manifest["pin_bindings"]
+        names = [e if isinstance(e, str) else e["name"] for e in entries]
         layout = PinMap.load(pinmap_path) if pinmap_path else manifest_layout(names, tables)
+        unavailable = {e["optional_group"] for e in entries if isinstance(e, dict)
+                       and "optional_group" in e and e["name"] not in layout.pins_by_name}
+        names = [name for name, entry in zip(names, entries)
+                 if not (isinstance(entry, dict) and entry.get("optional_group") in unavailable)]
         self.label = str(layout.raw.get("label") or pinmap_path or "app manifest")
         self.resolver = PinResolver(layout)
         self.totals = layout.totals
