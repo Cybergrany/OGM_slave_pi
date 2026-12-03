@@ -1,0 +1,2 @@
+[dependency-groups]
+preview = ["pygame-ce>=2.5.5,<3"]

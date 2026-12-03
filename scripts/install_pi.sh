@@ -1030,7 +1030,7 @@ if [[ -n "$APPS_REL_UNDER_TARGET" && -d "$APPS_DIR" ]]; then
 fi
 
 if command -v rsync >/dev/null 2>&1; then
-  rsync_args=(rsync -a --exclude '.git')
+  rsync_args=(rsync -a --exclude '.git' --exclude '/tools/slave_pi_graphics/')
   if [[ "$PRESERVE_EXISTING_APPS" == "true" ]]; then
     rsync_args+=(--exclude "${APPS_REL_UNDER_TARGET}/")
   fi
@@ -1044,7 +1044,9 @@ else
     echo "Warning: rsync not found; --delete ignored" >&2
   fi
   if [[ "$PRESERVE_EXISTING_APPS" == "true" ]]; then
-    tar -C "$ROOT_DIR" --exclude '.git' --exclude "$APPS_REL_UNDER_TARGET" -cf - . | tar -C "$TARGET_DIR" -xf -
+    tar -C "$ROOT_DIR" --exclude '.git' --exclude "$APPS_REL_UNDER_TARGET" --exclude './tools/slave_pi_graphics' -cf - . | tar -C "$TARGET_DIR" -xf -
+  elif [[ -d "$ROOT_DIR/tools/slave_pi_graphics" ]]; then
+    tar -C "$ROOT_DIR" --exclude './tools/slave_pi_graphics' -cf - . | tar -C "$TARGET_DIR" -xf -
   else
     cp -a "$ROOT_DIR/." "$TARGET_DIR/"
   fi
