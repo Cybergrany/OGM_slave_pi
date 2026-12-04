@@ -485,7 +485,7 @@ class IPCServer:
             "subscribed": True,
             "events": sorted(subscriber.events),
             "types": sorted(subscriber.types),
-            "names": sorted(subscriber.names) if subscriber.names is not None else None,
+            "names": sorted(subscriber.names) if subscriber.names else None,
             "ipc_seq": current_ipc_seq,
             "since_ipc_seq": since_ipc_seq,
             "replayed": len(replay_events),

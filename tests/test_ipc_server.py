@@ -422,6 +422,17 @@ class IPCServerEventStreamTest(unittest.TestCase):
         self.assertEqual(event["event"], "board_reset")
         self.assertEqual(event["ipc_seq"], 1)
 
+    def test_empty_name_filter_preserves_ack_and_only_receives_board_reset(self) -> None:
+        server = make_server()
+        harness = SubscribeHarness(server, {"names": [], "events": ["change", "board_reset"]})
+        try:
+            self.assertIsNone(read_json(harness.conn)["names"])
+            server._set_pin("RESET", {"coils": [1]})
+            server.publish_events([{"event": "board_reset"}])
+            self.assertEqual(read_json(harness.conn)["ipc_seq"], 2)
+        finally:
+            harness.close()
+
     def test_subscriber_overflow_reports_terminal_error(self) -> None:
         sub = Subscriber(
             conn=Mock(spec=socket.socket),
