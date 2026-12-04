@@ -583,7 +583,6 @@ class BoardReset(PinHandler):
 
     def update(self, _now: float) -> None:
         if self.coil.get():
-            self.coil.set(0)
             self.runtime.reset_all("board_reset")
 
     def reset(self) -> None:
@@ -810,20 +809,21 @@ class PinRuntime:
             return
         try:
             LOGGER.info("Board reset triggered (%s)", reason or "manual")
-            self._last_reset_time = time.monotonic()
-            self._reset_generation += 1
-            for handler in self._handlers:
-                handler.reset()
-            self.store.seed_pin_hash(self.pinmap)
-            self._emit_event(
-                "board_reset",
-                {
-                    "source": "runtime",
-                    "reason": reason or "manual",
-                    "reset_generation": self._reset_generation,
-                    "ts_ms": int(time.time() * 1000),
-                },
-            )
+            with self.store.event_writer, self.store.transaction:
+                self._last_reset_time = time.monotonic()
+                self._reset_generation += 1
+                for handler in self._handlers:
+                    handler.reset()
+                self.store.seed_pin_hash(self.pinmap)
+                self._emit_event(
+                    "board_reset",
+                    {
+                        "source": "runtime",
+                        "reason": reason or "manual",
+                        "reset_generation": self._reset_generation,
+                        "ts_ms": int(time.time() * 1000),
+                    },
+                )
         finally:
             self._reset_lock.release()
 

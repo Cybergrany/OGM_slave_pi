@@ -1,7 +1,9 @@
 import json
 import queue
+import socket
 import threading
 import unittest
+from unittest.mock import Mock
 
 from ogm_pi.ipc_server import AppAccess, AppAccessPolicy, IPCServer, PEER_APP_REQUEST_KEY, Subscriber
 from ogm_pi.pinmap import PinMap, PinRecord, RegSpan
@@ -66,43 +68,65 @@ def make_server(*, event_log_max: int = 8, subscriber_queue_max: int = 8) -> IPC
     )
 
 
-class FakeConn:
-    def __init__(self) -> None:
-        self.lines: "queue.Queue[bytes]" = queue.Queue()
-
-    def sendall(self, data: bytes) -> None:
-        self.lines.put(data)
-
-    def close(self) -> None:
-        pass
-
-
-def read_json(conn: FakeConn) -> dict:
-    try:
-        raw = conn.lines.get(timeout=1.0)
-    except queue.Empty as exc:
-        raise AssertionError("expected JSON line, got timeout") from exc
-    return json.loads(raw.decode("utf-8"))
+def read_json(conn) -> dict:
+    return json.loads(conn.readline())
 
 
 class SubscribeHarness:
     def __init__(self, server: IPCServer, request: dict) -> None:
         self.server = server
-        self.conn = FakeConn()
+        endpoint, self.peer = socket.socketpair()
+        self.peer.settimeout(2)
+        self.conn = self.peer.makefile("rb")
         self.thread = threading.Thread(
-            target=server._handle_subscribe,
-            args=(self.conn, request),
+            target=server._handle_client,
+            args=(endpoint,),
             daemon=True,
         )
         self.thread.start()
+        self.peer.sendall(json.dumps({"cmd": "subscribe", **request}).encode() + b"\n")
 
     def close(self) -> None:
         self.conn.close()
+        self.peer.close()
         self.server.stop()
         self.thread.join(timeout=1.5)
 
 
 class IPCServerEventStreamTest(unittest.TestCase):
+    def test_idle_subscriber_releases_worker_after_peer_closes(self) -> None:
+        server = make_server()
+        harness = SubscribeHarness(server, {})
+        try:
+            self.assertTrue(read_json(harness.conn)["subscribed"])
+            harness.conn.close()
+            harness.peer.close()
+            harness.thread.join(timeout=2.5)
+            self.assertFalse(harness.thread.is_alive())
+            self.assertEqual(server._subscribers, [])
+        finally:
+            harness.close()
+
+    def test_half_closed_subscriber_can_still_receive_events_after_idle_check(self) -> None:
+        server = make_server()
+        harness = SubscribeHarness(server, {"events": ["board_reset"]})
+        try:
+            self.assertTrue(read_json(harness.conn)["subscribed"])
+            harness.peer.shutdown(socket.SHUT_WR)
+            harness.thread.join(timeout=1.2)
+            server.publish_events([{"event": "board_reset"}])
+            self.assertEqual(read_json(harness.conn)["event"], "board_reset")
+        finally:
+            harness.close()
+
+    def test_peer_gone_during_ack_releases_registered_subscriber(self) -> None:
+        server = make_server()
+        endpoint, peer = socket.socketpair()
+        peer.close()
+        with endpoint:
+            server._handle_subscribe(endpoint, {"cmd": "subscribe"})
+        self.assertEqual(server._subscribers, [])
+
     def test_app_reload_passes_optional_app_name(self) -> None:
         server = make_server()
         seen: list[str | None] = []
@@ -267,6 +291,69 @@ class IPCServerEventStreamTest(unittest.TestCase):
         self.assertEqual(response["current_ipc_seq"], 2)
         self.assertEqual(response["oldest_ipc_seq"], 2)
 
+    def test_quiet_pin_replays_then_receives_live_events_after_unrelated_churn(self) -> None:
+        server = make_server(event_log_max=2)
+        for value in range(1, 21):
+            server._set_pin("audio_ctrl", {"holding_regs": [value, 0, 0, 0]})
+        server._set_pin("RESET", {"coils": [1]})
+        harness = SubscribeHarness(server, {"events": ["change", "board_reset"], "names": ["RESET"],
+                                            "since_ipc_seq": 0})
+        try:
+            ack = read_json(harness.conn)
+            self.assertTrue(ack["ok"])
+            self.assertEqual((ack["replayed"], ack["ipc_seq"]), (1, 21))
+            server.publish_events([{"event": "board_reset"}])
+            self.assertEqual(read_json(harness.conn)["ipc_seq"], 21)
+            self.assertEqual(read_json(harness.conn)["ipc_seq"], 22)
+        finally:
+            harness.close()
+
+    def test_evicted_events_use_the_same_filters_as_live_delivery(self) -> None:
+        server = make_server(event_log_max=1)
+        server.publish_events([
+            {"event": "change", "name": "audio_ctrl", "types": ["coils", "holding_regs"]},
+            {"event": "board_reset"},
+            {"event": "change", "name": "audio_slot_01", "types": ["holding_regs"]},
+            {"event": "change", "name": "RESET", "types": ["coils"]},
+        ])
+        for events, types, names, since, ok in [
+            ({"change"}, {"coils"}, {"audio_ctrl"}, 0, False),
+            ({"change"}, {"holding_regs"}, {"audio_ctrl"}, 0, False),
+            ({"change"}, {"coils"}, None, 1, True),
+            ({"change"}, {"holding_regs"}, None, 2, False),
+            ({"change"}, {"coils", "holding_regs"}, {"RESET"}, 0, True),
+            ({"change"}, {"coils"}, {"audio_slot_01"}, 0, True),
+            ({"change"}, set(), None, 0, True),
+            ({"change"}, {"holding_regs"}, set(), 0, True),
+            ({"change", "board_reset"}, {"coils"}, {"RESET"}, 1, False),
+            ({"board_reset"}, set(), set(), 1, False),
+            ({"board_reset"}, set(), set(), 2, True),
+        ]:
+            with self.subTest(events=events, types=types, names=names, since=since):
+                sub = Subscriber(Mock(), events, types, names, queue.Queue())
+                reply = server._register_subscriber(sub, since, None)
+                self.assertEqual(reply["ok"], ok)
+                if not ok:
+                    self.assertEqual(reply["error"], "replay_unavailable")
+
+    def test_unknown_pins_cannot_grow_the_replay_index(self) -> None:
+        server = make_server(event_log_max=1)
+        server.publish_events({"event": "change", "types": ["coils"], "name": f"unknown_{n}"}
+                              for n in range(1000))
+        self.assertEqual(server._evicted_changes, {(None, "coils"): 999})
+        self.assertEqual(server._last_ipc_seq_by_pin, {})
+        for names, ok in [({"RESET"}, True), ({"unknown_10"}, False), (None, False)]:
+            sub = Subscriber(Mock(), {"change"}, {"coils"}, names, queue.Queue())
+            self.assertEqual(server._register_subscriber(sub, 0, None)["ok"], ok)
+
+    def test_future_cursor_and_oversized_matching_replay_still_fail(self) -> None:
+        server = make_server(event_log_max=2, subscriber_queue_max=1)
+        server.publish_events([{"event": "board_reset"}] * 2)
+        sub = Subscriber(Mock(), {"board_reset"}, set(), set(), queue.Queue())
+        self.assertEqual(server._register_subscriber(sub, 0, None)["error"], "replay_too_large")
+        self.assertIn("ahead of current", server._register_subscriber(sub, 3, None)["error"])
+        self.assertEqual(server._subscribers, [])
+
     def test_ipc_set_publishes_change_event_with_offsets(self) -> None:
         server = make_server()
         harness = SubscribeHarness(
@@ -335,9 +422,20 @@ class IPCServerEventStreamTest(unittest.TestCase):
         self.assertEqual(event["event"], "board_reset")
         self.assertEqual(event["ipc_seq"], 1)
 
+    def test_empty_name_filter_preserves_ack_and_only_receives_board_reset(self) -> None:
+        server = make_server()
+        harness = SubscribeHarness(server, {"names": [], "events": ["change", "board_reset"]})
+        try:
+            self.assertIsNone(read_json(harness.conn)["names"])
+            server._set_pin("RESET", {"coils": [1]})
+            server.publish_events([{"event": "board_reset"}])
+            self.assertEqual(read_json(harness.conn)["ipc_seq"], 2)
+        finally:
+            harness.close()
+
     def test_subscriber_overflow_reports_terminal_error(self) -> None:
         sub = Subscriber(
-            conn=FakeConn(),
+            conn=Mock(spec=socket.socket),
             events={"change"},
             types={"holding_regs"},
             names=None,

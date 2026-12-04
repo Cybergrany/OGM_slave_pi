@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import queue
+import select
 import socket
 import struct
 import threading
@@ -17,7 +18,7 @@ from typing import Any, Callable, Deque, Dict, Iterable, Optional, Set
 from .gpio import GpioAdapter
 from .gpio_claims import GpioClaimRegistry
 from .pin_resolver import HandleInfo, PinResolver
-from .pinmap import PinMap
+from .pinmap import PinMap, PinRecord
 from .store import RegisterStore
 
 LOGGER = logging.getLogger(__name__)
@@ -197,11 +198,12 @@ class IPCServer:
         self._stop_event = threading.Event()
         self._subscribers: list[Subscriber] = []
         self._sub_lock = threading.Lock()
-        self._state_lock = threading.RLock()
         self._last_seq_by_pin: Dict[str, int] = {}
         self._last_ipc_seq_by_pin: Dict[str, int] = {}
         self._ipc_seq = 0
         self._event_log: Deque[Dict[str, Any]] = deque(maxlen=self._event_log_max)
+        self._evicted_reset_seq = 0
+        self._evicted_changes: Dict[tuple[Optional[str], str], int] = {}
         self._startup_error: Optional[str] = None
         self._startup_error_lock = threading.Lock()
 
@@ -268,14 +270,15 @@ class IPCServer:
 
     def publish_events(self, events: Iterable[Dict[str, Any]]) -> None:
         """Publish events to any matching subscribers."""
-        with self._sub_lock:
+        # Always acquire the store transaction before the subscriber lock.
+        with self._store.transaction, self._sub_lock:
             for raw_event in events:
                 event = dict(raw_event)
                 self._ipc_seq += 1
                 event["ipc_seq"] = self._ipc_seq
                 event.setdefault("ts_ms", int(time.time() * 1000))
                 name = event.get("name")
-                if name and event.get("event") == "change":
+                if name in self._pinmap.pins_by_name and event.get("event") == "change":
                     pin_name = str(name)
                     self._last_ipc_seq_by_pin[pin_name] = self._ipc_seq
                     source_seq = event.get("seq")
@@ -286,6 +289,8 @@ class IPCServer:
                             self._last_seq_by_pin.get(pin_name, 0),
                             self._ipc_seq,
                         )
+                if len(self._event_log) == self._event_log_max:
+                    self._record_eviction(self._event_log[0])
                 self._event_log.append(event)
 
                 overflowed: list[Subscriber] = []
@@ -309,11 +314,34 @@ class IPCServer:
                         sub.dropped,
                     )
 
+    def _record_eviction(self, event: Dict[str, Any]) -> None:
+        seq = event["ipc_seq"]
+        if event.get("event") == "board_reset":
+            self._evicted_reset_seq = seq
+        elif event.get("event") == "change":
+            name = event.get("name")
+            # Production changes name a configured pin. One fallback bucket per
+            # type bounds the index even if an event source supplies other names.
+            pin = name if name in self._pinmap.pins_by_name else None
+            for kind in event.get("types") or ():
+                if kind in SUPPORTED_TYPES:
+                    self._evicted_changes[(pin, kind)] = seq
+
+    def _lost_matching_event(self, subscriber: Subscriber, since: int) -> bool:
+        if "board_reset" in subscriber.events and self._evicted_reset_seq > since:
+            return True
+        if "change" not in subscriber.events:
+            return False
+        names = None if subscriber.names is None else {
+            name if name in self._pinmap.pins_by_name else None for name in subscriber.names
+        }
+        return any(seq > since and kind in subscriber.types and (names is None or pin in names)
+                   for (pin, kind), seq in self._evicted_changes.items())
+
     def _handle_client(self, conn: socket.socket) -> None:
         """Handle a single client connection (one request per line)."""
         peer_app_name = self._peer_app_name(conn)
-        with conn:
-            fileobj = conn.makefile("rb")
+        with conn, conn.makefile("rb") as fileobj:
             for raw in fileobj:
                 line = raw.strip()
                 if not line:
@@ -384,24 +412,44 @@ class IPCServer:
             names=names,
             queue=queue.Queue(maxsize=self._subscriber_queue_max),
         )
+        response = self._register_subscriber(subscriber, since_ipc_seq, request_id)
+        try:
+            conn.sendall(json.dumps(response).encode("utf-8") + b"\n")
+            if not response["ok"]:
+                return
+            # A subscriber may half-close its request side and keep reading.
+            # poll always reports a full hangup or error, even with no events requested.
+            peer = select.poll()
+            peer.register(conn, 0)
+            while not self._stop_event.is_set():
+                try:
+                    event = subscriber.queue.get(timeout=1.0)
+                except queue.Empty:
+                    if subscriber.closed or peer.poll(0):
+                        break
+                    continue
+                conn.sendall(json.dumps(event).encode("utf-8") + b"\n")
+                if subscriber.closed:
+                    break
+        except OSError:
+            pass
+        finally:
+            with self._sub_lock:
+                if subscriber in self._subscribers:
+                    self._subscribers.remove(subscriber)
 
+    def _register_subscriber(self, subscriber: Subscriber, since_ipc_seq: Optional[int],
+                             request_id: Any) -> Dict[str, Any]:
+        """Check replay and attach to live events under one lock, before socket I/O."""
         with self._sub_lock:
             current_ipc_seq = self._ipc_seq
             replay_events: list[Dict[str, Any]] = []
             if since_ipc_seq is not None:
                 oldest_ipc_seq = int(self._event_log[0]["ipc_seq"]) if self._event_log else current_ipc_seq + 1
                 if since_ipc_seq > current_ipc_seq:
-                    conn.sendall(
-                        json.dumps(
-                            self._error(
-                                f"since_ipc_seq {since_ipc_seq} is ahead of current ipc_seq {current_ipc_seq}",
-                                request_id,
-                            )
-                        ).encode("utf-8")
-                        + b"\n"
-                    )
-                    return
-                if since_ipc_seq < oldest_ipc_seq - 1:
+                    return self._error(
+                        f"since_ipc_seq {since_ipc_seq} is ahead of current ipc_seq {current_ipc_seq}", request_id)
+                if since_ipc_seq < oldest_ipc_seq - 1 and self._lost_matching_event(subscriber, since_ipc_seq):
                     response = self._error("replay_unavailable", request_id)
                     response.update(
                         {
@@ -410,8 +458,7 @@ class IPCServer:
                             "since_ipc_seq": since_ipc_seq,
                         }
                     )
-                    conn.sendall(json.dumps(response).encode("utf-8") + b"\n")
-                    return
+                    return response
                 replay_events = [
                     event
                     for event in self._event_log
@@ -427,8 +474,7 @@ class IPCServer:
                             "queue_max": self._subscriber_queue_max,
                         }
                     )
-                    conn.sendall(json.dumps(response).encode("utf-8") + b"\n")
-                    return
+                    return response
 
             self._subscribers.append(subscriber)
             for event in replay_events:
@@ -437,9 +483,9 @@ class IPCServer:
         ack = {
             "ok": True,
             "subscribed": True,
-            "events": sorted(events),
-            "types": sorted(types),
-            "names": sorted(names) if names else None,
+            "events": sorted(subscriber.events),
+            "types": sorted(subscriber.types),
+            "names": sorted(subscriber.names) if subscriber.names else None,
             "ipc_seq": current_ipc_seq,
             "since_ipc_seq": since_ipc_seq,
             "replayed": len(replay_events),
@@ -449,25 +495,7 @@ class IPCServer:
         }
         if request_id is not None:
             ack["id"] = request_id
-        conn.sendall(json.dumps(ack).encode("utf-8") + b"\n")
-
-        try:
-            while not self._stop_event.is_set():
-                try:
-                    event = subscriber.queue.get(timeout=1.0)
-                except queue.Empty:
-                    if subscriber.closed:
-                        break
-                    continue
-                conn.sendall(json.dumps(event).encode("utf-8") + b"\n")
-                if subscriber.closed:
-                    break
-        except OSError:
-            pass
-        finally:
-            with self._sub_lock:
-                if subscriber in self._subscribers:
-                    self._subscribers.remove(subscriber)
+        return ack
 
     def _parse_events(self, raw: Any) -> Set[str]:
         """Parse subscribe event names."""
@@ -549,7 +577,7 @@ class IPCServer:
     def _get_many(self, raw_handles: Any, *, request: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         if not isinstance(raw_handles, list):
             raise ValueError("handles must be a list")
-        with self._state_lock:
+        with self._store.transaction:
             items = []
             for raw in raw_handles:
                 handle = self._coerce_handle(raw)
@@ -561,9 +589,8 @@ class IPCServer:
     def _set_many(self, raw_writes: Any, *, request: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         if not isinstance(raw_writes, list):
             raise ValueError("writes must be a list")
-        with self._state_lock:
+        with self._store.event_writer, self._store.transaction:
             items = []
-            events: list[Dict[str, Any]] = []
             for entry in raw_writes:
                 if not isinstance(entry, dict):
                     raise ValueError("each write entry must be an object")
@@ -573,12 +600,8 @@ class IPCServer:
                 if not isinstance(values, dict):
                     raise ValueError("write values must be an object of register arrays")
                 pin = self._resolver.pin_for_handle(handle)
-                before = self._store.get_pin(pin)
-                updated = self._store.set_pin(pin, values)
-                events.extend(self._change_events_from_pin_delta(pin.name, before, updated, source="ipc"))
+                updated = self._write_pin(pin, values)
                 items.append({"handle": handle, "name": pin.name, "values": updated})
-            if events:
-                self.publish_events(events)
             return {"items": items, "ipc_seq": self._ipc_seq}
 
     def _gpio_read(self, raw_handles: Any, *, request: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -714,7 +737,7 @@ class IPCServer:
         """Return register values for a named pin."""
         if not name:
             raise ValueError("Missing pin name")
-        with self._state_lock:
+        with self._store.transaction:
             pin = self._pinmap.find_pin(str(name))
             self._ensure_app_pin_access(request, self._resolver.handle_for_name(pin.name), write=False)
             payload = {"name": pin.name, "values": self._store.get_pin(pin), "ipc_seq": self._ipc_seq}
@@ -736,15 +759,27 @@ class IPCServer:
             raise ValueError("Missing pin name")
         if not isinstance(values, dict):
             raise ValueError("values must be an object of register arrays")
-        with self._state_lock:
+        with self._store.event_writer, self._store.transaction:
             pin = self._pinmap.find_pin(str(name))
             self._ensure_app_pin_access(request, self._resolver.handle_for_name(pin.name), write=True)
-            before = self._store.get_pin(pin)
+            updated = self._write_pin(pin, values)
+            return {"name": pin.name, "values": updated, "ipc_seq": self._ipc_seq}
+
+    def _write_pin(self, pin: PinRecord, values: Dict[str, Any]) -> Dict[str, list[int]]:
+        """Publish every applied change while the caller owns the write transaction."""
+        before = self._store.get_pin(pin)
+        updated = None
+        try:
             updated = self._store.set_pin(pin, values)
+            return updated
+        finally:
+            # Existing writes can partially apply before a later span or batch
+            # entry fails validation. Those changes still belong in the stream.
+            if updated is None:
+                updated = self._store.get_pin(pin)
             events = self._change_events_from_pin_delta(pin.name, before, updated, source="ipc")
             if events:
                 self.publish_events(events)
-            return {"name": pin.name, "values": updated, "ipc_seq": self._ipc_seq}
 
     def _change_events_from_pin_delta(
         self,
