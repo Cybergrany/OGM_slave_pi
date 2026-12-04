@@ -207,6 +207,13 @@ Helper script:
 - `ipc_seq` on every event; strict clients can reconnect with
   `since_ipc_seq` to replay retained events without a delivery gap
 
+`get` and `get_many` return register values and an `ipc_seq` from the same
+snapshot. A client can subscribe from that cursor using its usual filters.
+When the shared history fills, unrelated pin changes can age out without
+interrupting that client. An evicted matching event returns
+`replay_unavailable`. Board resets match every subscription that requests
+them, regardless of pin names or register types.
+
 `get` can include `since` to check for master-originated changes:
 ```bash
 printf '{"id":2,"cmd":"get","name":"LightRelay","since":40}\n' | socat - UNIX-CONNECT:/run/ogm_pi.sock

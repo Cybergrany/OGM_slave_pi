@@ -291,6 +291,69 @@ class IPCServerEventStreamTest(unittest.TestCase):
         self.assertEqual(response["current_ipc_seq"], 2)
         self.assertEqual(response["oldest_ipc_seq"], 2)
 
+    def test_quiet_pin_replays_then_receives_live_events_after_unrelated_churn(self) -> None:
+        server = make_server(event_log_max=2)
+        for value in range(1, 21):
+            server._set_pin("audio_ctrl", {"holding_regs": [value, 0, 0, 0]})
+        server._set_pin("RESET", {"coils": [1]})
+        harness = SubscribeHarness(server, {"events": ["change", "board_reset"], "names": ["RESET"],
+                                            "since_ipc_seq": 0})
+        try:
+            ack = read_json(harness.conn)
+            self.assertTrue(ack["ok"])
+            self.assertEqual((ack["replayed"], ack["ipc_seq"]), (1, 21))
+            server.publish_events([{"event": "board_reset"}])
+            self.assertEqual(read_json(harness.conn)["ipc_seq"], 21)
+            self.assertEqual(read_json(harness.conn)["ipc_seq"], 22)
+        finally:
+            harness.close()
+
+    def test_evicted_events_use_the_same_filters_as_live_delivery(self) -> None:
+        server = make_server(event_log_max=1)
+        server.publish_events([
+            {"event": "change", "name": "audio_ctrl", "types": ["coils", "holding_regs"]},
+            {"event": "board_reset"},
+            {"event": "change", "name": "audio_slot_01", "types": ["holding_regs"]},
+            {"event": "change", "name": "RESET", "types": ["coils"]},
+        ])
+        for events, types, names, since, ok in [
+            ({"change"}, {"coils"}, {"audio_ctrl"}, 0, False),
+            ({"change"}, {"holding_regs"}, {"audio_ctrl"}, 0, False),
+            ({"change"}, {"coils"}, None, 1, True),
+            ({"change"}, {"holding_regs"}, None, 2, False),
+            ({"change"}, {"coils", "holding_regs"}, {"RESET"}, 0, True),
+            ({"change"}, {"coils"}, {"audio_slot_01"}, 0, True),
+            ({"change"}, set(), None, 0, True),
+            ({"change"}, {"holding_regs"}, set(), 0, True),
+            ({"change", "board_reset"}, {"coils"}, {"RESET"}, 1, False),
+            ({"board_reset"}, set(), set(), 1, False),
+            ({"board_reset"}, set(), set(), 2, True),
+        ]:
+            with self.subTest(events=events, types=types, names=names, since=since):
+                sub = Subscriber(Mock(), events, types, names, queue.Queue())
+                reply = server._register_subscriber(sub, since, None)
+                self.assertEqual(reply["ok"], ok)
+                if not ok:
+                    self.assertEqual(reply["error"], "replay_unavailable")
+
+    def test_unknown_pins_cannot_grow_the_replay_index(self) -> None:
+        server = make_server(event_log_max=1)
+        server.publish_events({"event": "change", "types": ["coils"], "name": f"unknown_{n}"}
+                              for n in range(1000))
+        self.assertEqual(server._evicted_changes, {(None, "coils"): 999})
+        self.assertEqual(server._last_ipc_seq_by_pin, {})
+        for names, ok in [({"RESET"}, True), ({"unknown_10"}, False), (None, False)]:
+            sub = Subscriber(Mock(), {"change"}, {"coils"}, names, queue.Queue())
+            self.assertEqual(server._register_subscriber(sub, 0, None)["ok"], ok)
+
+    def test_future_cursor_and_oversized_matching_replay_still_fail(self) -> None:
+        server = make_server(event_log_max=2, subscriber_queue_max=1)
+        server.publish_events([{"event": "board_reset"}] * 2)
+        sub = Subscriber(Mock(), {"board_reset"}, set(), set(), queue.Queue())
+        self.assertEqual(server._register_subscriber(sub, 0, None)["error"], "replay_too_large")
+        self.assertIn("ahead of current", server._register_subscriber(sub, 3, None)["error"])
+        self.assertEqual(server._subscribers, [])
+
     def test_ipc_set_publishes_change_event_with_offsets(self) -> None:
         server = make_server()
         harness = SubscribeHarness(

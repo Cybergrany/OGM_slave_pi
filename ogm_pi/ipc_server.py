@@ -202,6 +202,8 @@ class IPCServer:
         self._last_ipc_seq_by_pin: Dict[str, int] = {}
         self._ipc_seq = 0
         self._event_log: Deque[Dict[str, Any]] = deque(maxlen=self._event_log_max)
+        self._evicted_reset_seq = 0
+        self._evicted_changes: Dict[tuple[Optional[str], str], int] = {}
         self._startup_error: Optional[str] = None
         self._startup_error_lock = threading.Lock()
 
@@ -276,7 +278,7 @@ class IPCServer:
                 event["ipc_seq"] = self._ipc_seq
                 event.setdefault("ts_ms", int(time.time() * 1000))
                 name = event.get("name")
-                if name and event.get("event") == "change":
+                if name in self._pinmap.pins_by_name and event.get("event") == "change":
                     pin_name = str(name)
                     self._last_ipc_seq_by_pin[pin_name] = self._ipc_seq
                     source_seq = event.get("seq")
@@ -287,6 +289,8 @@ class IPCServer:
                             self._last_seq_by_pin.get(pin_name, 0),
                             self._ipc_seq,
                         )
+                if len(self._event_log) == self._event_log_max:
+                    self._record_eviction(self._event_log[0])
                 self._event_log.append(event)
 
                 overflowed: list[Subscriber] = []
@@ -309,6 +313,30 @@ class IPCServer:
                         event.get("name"),
                         sub.dropped,
                     )
+
+    def _record_eviction(self, event: Dict[str, Any]) -> None:
+        seq = event["ipc_seq"]
+        if event.get("event") == "board_reset":
+            self._evicted_reset_seq = seq
+        elif event.get("event") == "change":
+            name = event.get("name")
+            # Production changes name a configured pin. One fallback bucket per
+            # type bounds the index even if an event source supplies other names.
+            pin = name if name in self._pinmap.pins_by_name else None
+            for kind in event.get("types") or ():
+                if kind in SUPPORTED_TYPES:
+                    self._evicted_changes[(pin, kind)] = seq
+
+    def _lost_matching_event(self, subscriber: Subscriber, since: int) -> bool:
+        if "board_reset" in subscriber.events and self._evicted_reset_seq > since:
+            return True
+        if "change" not in subscriber.events:
+            return False
+        names = None if subscriber.names is None else {
+            name if name in self._pinmap.pins_by_name else None for name in subscriber.names
+        }
+        return any(seq > since and kind in subscriber.types and (names is None or pin in names)
+                   for (pin, kind), seq in self._evicted_changes.items())
 
     def _handle_client(self, conn: socket.socket) -> None:
         """Handle a single client connection (one request per line)."""
@@ -384,73 +412,11 @@ class IPCServer:
             names=names,
             queue=queue.Queue(maxsize=self._subscriber_queue_max),
         )
-
-        with self._sub_lock:
-            current_ipc_seq = self._ipc_seq
-            replay_events: list[Dict[str, Any]] = []
-            if since_ipc_seq is not None:
-                oldest_ipc_seq = int(self._event_log[0]["ipc_seq"]) if self._event_log else current_ipc_seq + 1
-                if since_ipc_seq > current_ipc_seq:
-                    conn.sendall(
-                        json.dumps(
-                            self._error(
-                                f"since_ipc_seq {since_ipc_seq} is ahead of current ipc_seq {current_ipc_seq}",
-                                request_id,
-                            )
-                        ).encode("utf-8")
-                        + b"\n"
-                    )
-                    return
-                if since_ipc_seq < oldest_ipc_seq - 1:
-                    response = self._error("replay_unavailable", request_id)
-                    response.update(
-                        {
-                            "current_ipc_seq": current_ipc_seq,
-                            "oldest_ipc_seq": oldest_ipc_seq,
-                            "since_ipc_seq": since_ipc_seq,
-                        }
-                    )
-                    conn.sendall(json.dumps(response).encode("utf-8") + b"\n")
-                    return
-                replay_events = [
-                    event
-                    for event in self._event_log
-                    if int(event.get("ipc_seq", 0)) > since_ipc_seq and subscriber.matches(event)
-                ]
-                if len(replay_events) > self._subscriber_queue_max:
-                    response = self._error("replay_too_large", request_id)
-                    response.update(
-                        {
-                            "current_ipc_seq": current_ipc_seq,
-                            "since_ipc_seq": since_ipc_seq,
-                            "replay_count": len(replay_events),
-                            "queue_max": self._subscriber_queue_max,
-                        }
-                    )
-                    conn.sendall(json.dumps(response).encode("utf-8") + b"\n")
-                    return
-
-            self._subscribers.append(subscriber)
-            for event in replay_events:
-                subscriber.enqueue(event)
-
-        ack = {
-            "ok": True,
-            "subscribed": True,
-            "events": sorted(events),
-            "types": sorted(types),
-            "names": sorted(names) if names else None,
-            "ipc_seq": current_ipc_seq,
-            "since_ipc_seq": since_ipc_seq,
-            "replayed": len(replay_events),
-            "event_log_max": self._event_log_max,
-            "queue_max": self._subscriber_queue_max,
-            "overflow_policy": "disconnect",
-        }
-        if request_id is not None:
-            ack["id"] = request_id
+        response = self._register_subscriber(subscriber, since_ipc_seq, request_id)
         try:
-            conn.sendall(json.dumps(ack).encode("utf-8") + b"\n")
+            conn.sendall(json.dumps(response).encode("utf-8") + b"\n")
+            if not response["ok"]:
+                return
             # A subscriber may half-close its request side and keep reading.
             # poll always reports a full hangup or error, even with no events requested.
             peer = select.poll()
@@ -471,6 +437,65 @@ class IPCServer:
             with self._sub_lock:
                 if subscriber in self._subscribers:
                     self._subscribers.remove(subscriber)
+
+    def _register_subscriber(self, subscriber: Subscriber, since_ipc_seq: Optional[int],
+                             request_id: Any) -> Dict[str, Any]:
+        """Check replay and attach to live events under one lock, before socket I/O."""
+        with self._sub_lock:
+            current_ipc_seq = self._ipc_seq
+            replay_events: list[Dict[str, Any]] = []
+            if since_ipc_seq is not None:
+                oldest_ipc_seq = int(self._event_log[0]["ipc_seq"]) if self._event_log else current_ipc_seq + 1
+                if since_ipc_seq > current_ipc_seq:
+                    return self._error(
+                        f"since_ipc_seq {since_ipc_seq} is ahead of current ipc_seq {current_ipc_seq}", request_id)
+                if since_ipc_seq < oldest_ipc_seq - 1 and self._lost_matching_event(subscriber, since_ipc_seq):
+                    response = self._error("replay_unavailable", request_id)
+                    response.update(
+                        {
+                            "current_ipc_seq": current_ipc_seq,
+                            "oldest_ipc_seq": oldest_ipc_seq,
+                            "since_ipc_seq": since_ipc_seq,
+                        }
+                    )
+                    return response
+                replay_events = [
+                    event
+                    for event in self._event_log
+                    if int(event.get("ipc_seq", 0)) > since_ipc_seq and subscriber.matches(event)
+                ]
+                if len(replay_events) > self._subscriber_queue_max:
+                    response = self._error("replay_too_large", request_id)
+                    response.update(
+                        {
+                            "current_ipc_seq": current_ipc_seq,
+                            "since_ipc_seq": since_ipc_seq,
+                            "replay_count": len(replay_events),
+                            "queue_max": self._subscriber_queue_max,
+                        }
+                    )
+                    return response
+
+            self._subscribers.append(subscriber)
+            for event in replay_events:
+                subscriber.enqueue(event)
+
+        ack = {
+            "ok": True,
+            "subscribed": True,
+            "events": sorted(subscriber.events),
+            "types": sorted(subscriber.types),
+            "names": sorted(subscriber.names) if subscriber.names is not None else None,
+            "ipc_seq": current_ipc_seq,
+            "since_ipc_seq": since_ipc_seq,
+            "replayed": len(replay_events),
+            "event_log_max": self._event_log_max,
+            "queue_max": self._subscriber_queue_max,
+            "overflow_policy": "disconnect",
+        }
+        if request_id is not None:
+            ack["id"] = request_id
+        return ack
 
     def _parse_events(self, raw: Any) -> Set[str]:
         """Parse subscribe event names."""
