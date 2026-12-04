@@ -18,7 +18,7 @@ from typing import Any, Callable, Deque, Dict, Iterable, Optional, Set
 from .gpio import GpioAdapter
 from .gpio_claims import GpioClaimRegistry
 from .pin_resolver import HandleInfo, PinResolver
-from .pinmap import PinMap
+from .pinmap import PinMap, PinRecord
 from .store import RegisterStore
 
 LOGGER = logging.getLogger(__name__)
@@ -198,7 +198,6 @@ class IPCServer:
         self._stop_event = threading.Event()
         self._subscribers: list[Subscriber] = []
         self._sub_lock = threading.Lock()
-        self._state_lock = threading.RLock()
         self._last_seq_by_pin: Dict[str, int] = {}
         self._last_ipc_seq_by_pin: Dict[str, int] = {}
         self._ipc_seq = 0
@@ -269,7 +268,8 @@ class IPCServer:
 
     def publish_events(self, events: Iterable[Dict[str, Any]]) -> None:
         """Publish events to any matching subscribers."""
-        with self._sub_lock:
+        # Always acquire the store transaction before the subscriber lock.
+        with self._store.transaction, self._sub_lock:
             for raw_event in events:
                 event = dict(raw_event)
                 self._ipc_seq += 1
@@ -552,7 +552,7 @@ class IPCServer:
     def _get_many(self, raw_handles: Any, *, request: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         if not isinstance(raw_handles, list):
             raise ValueError("handles must be a list")
-        with self._state_lock:
+        with self._store.transaction:
             items = []
             for raw in raw_handles:
                 handle = self._coerce_handle(raw)
@@ -564,9 +564,8 @@ class IPCServer:
     def _set_many(self, raw_writes: Any, *, request: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         if not isinstance(raw_writes, list):
             raise ValueError("writes must be a list")
-        with self._state_lock:
+        with self._store.event_writer, self._store.transaction:
             items = []
-            events: list[Dict[str, Any]] = []
             for entry in raw_writes:
                 if not isinstance(entry, dict):
                     raise ValueError("each write entry must be an object")
@@ -576,12 +575,8 @@ class IPCServer:
                 if not isinstance(values, dict):
                     raise ValueError("write values must be an object of register arrays")
                 pin = self._resolver.pin_for_handle(handle)
-                before = self._store.get_pin(pin)
-                updated = self._store.set_pin(pin, values)
-                events.extend(self._change_events_from_pin_delta(pin.name, before, updated, source="ipc"))
+                updated = self._write_pin(pin, values)
                 items.append({"handle": handle, "name": pin.name, "values": updated})
-            if events:
-                self.publish_events(events)
             return {"items": items, "ipc_seq": self._ipc_seq}
 
     def _gpio_read(self, raw_handles: Any, *, request: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -717,7 +712,7 @@ class IPCServer:
         """Return register values for a named pin."""
         if not name:
             raise ValueError("Missing pin name")
-        with self._state_lock:
+        with self._store.transaction:
             pin = self._pinmap.find_pin(str(name))
             self._ensure_app_pin_access(request, self._resolver.handle_for_name(pin.name), write=False)
             payload = {"name": pin.name, "values": self._store.get_pin(pin), "ipc_seq": self._ipc_seq}
@@ -739,15 +734,27 @@ class IPCServer:
             raise ValueError("Missing pin name")
         if not isinstance(values, dict):
             raise ValueError("values must be an object of register arrays")
-        with self._state_lock:
+        with self._store.event_writer, self._store.transaction:
             pin = self._pinmap.find_pin(str(name))
             self._ensure_app_pin_access(request, self._resolver.handle_for_name(pin.name), write=True)
-            before = self._store.get_pin(pin)
+            updated = self._write_pin(pin, values)
+            return {"name": pin.name, "values": updated, "ipc_seq": self._ipc_seq}
+
+    def _write_pin(self, pin: PinRecord, values: Dict[str, Any]) -> Dict[str, list[int]]:
+        """Publish every applied change while the caller owns the write transaction."""
+        before = self._store.get_pin(pin)
+        updated = None
+        try:
             updated = self._store.set_pin(pin, values)
+            return updated
+        finally:
+            # Existing writes can partially apply before a later span or batch
+            # entry fails validation. Those changes still belong in the stream.
+            if updated is None:
+                updated = self._store.get_pin(pin)
             events = self._change_events_from_pin_delta(pin.name, before, updated, source="ipc")
             if events:
                 self.publish_events(events)
-            return {"name": pin.name, "values": updated, "ipc_seq": self._ipc_seq}
 
     def _change_events_from_pin_delta(
         self,

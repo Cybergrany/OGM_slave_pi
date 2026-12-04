@@ -23,7 +23,11 @@ class RegisterStore:
         self.discretes = [0] * int(totals.get("discretes", 0))
         self.input_regs = [0] * int(totals.get("input_regs", 0))
         self.holding_regs = [0] * int(totals.get("holding_regs", 0))
-        self._lock = threading.Lock()
+        # A Modbus write owns its mapping from sync through reply. Other event
+        # writers take this lock first. Snapshots only need the shorter value /
+        # cursor transaction, so they can still run while the serial port writes.
+        self.event_writer = threading.RLock()
+        self.transaction = threading.RLock()
         self._dirty_updates: Dict[str, Dict[int, int]] = {
             "coils": {},
             "discretes": {},
@@ -33,12 +37,12 @@ class RegisterStore:
 
     def get_pin(self, pin: PinRecord) -> Dict[str, List[int]]:
         """Return all register values for the requested pin."""
-        with self._lock:
+        with self.transaction:
             return self._get_pin_unlocked(pin)
 
     def set_pin(self, pin: PinRecord, values: Dict[str, Any]) -> Dict[str, List[int]]:
         """Write register values for the requested pin and return the new state."""
-        with self._lock:
+        with self.transaction:
             for reg_name, payload in values.items():
                 if reg_name == "coils":
                     self._write_span(self.coils, pin.coils, payload, reg_name, coerce_bit, track_dirty=True)
@@ -68,7 +72,7 @@ class RegisterStore:
 
     def snapshot_tables(self) -> Dict[str, List[int]]:
         """Return copies of the register tables (used for Modbus sync)."""
-        with self._lock:
+        with self.transaction:
             return {
                 "coils": list(self.coils),
                 "discretes": list(self.discretes),
@@ -78,7 +82,7 @@ class RegisterStore:
 
     def update_tables(self, tables: Dict[str, List[int]], *, track_dirty: bool = True) -> None:
         """Replace register tables from a Modbus backend snapshot."""
-        with self._lock:
+        with self.transaction:
             self._apply_table(self.coils, tables.get("coils"), coerce_bit, "coils", track_dirty=track_dirty)
             self._apply_table(self.discretes, tables.get("discretes"), coerce_bit, "discretes", track_dirty=track_dirty)
             self._apply_table(
@@ -98,7 +102,7 @@ class RegisterStore:
 
     def apply_index_updates(self, updates: Dict[str, List[tuple[int, int]]], *, track_dirty: bool = True) -> None:
         """Apply sparse index updates (used for Modbus-originated changes)."""
-        with self._lock:
+        with self.transaction:
             self._apply_index_updates(
                 self.coils,
                 updates.get("coils"),
@@ -130,13 +134,13 @@ class RegisterStore:
 
     def read_registers(self, reg_name: str, span: RegSpan) -> List[int]:
         """Read a span from a register table by name."""
-        with self._lock:
+        with self.transaction:
             buffer = self._select_buffer(reg_name)
             return self._read_span(buffer, span)
 
     def read_register_index(self, reg_name: str, idx: int) -> int:
         """Read a single register value by table name and absolute index."""
-        with self._lock:
+        with self.transaction:
             buffer = self._select_buffer(reg_name)
             index = int(idx)
             if index < 0 or index >= len(buffer):
@@ -145,13 +149,13 @@ class RegisterStore:
 
     def write_registers(self, reg_name: str, span: RegSpan, payload: Any) -> None:
         """Write a span to a register table by name."""
-        with self._lock:
+        with self.transaction:
             buffer, coercer = self._select_buffer(reg_name, with_coercer=True)
             self._write_span(buffer, span, payload, reg_name, coercer, track_dirty=True)
 
     def write_register_index(self, reg_name: str, idx: int, value: Any) -> None:
         """Write a single register value by table name and absolute index."""
-        with self._lock:
+        with self.transaction:
             buffer, coercer = self._select_buffer(reg_name, with_coercer=True)
             index = int(idx)
             if index < 0 or index >= len(buffer):
@@ -164,7 +168,7 @@ class RegisterStore:
 
     def consume_dirty_updates(self, names: List[str] | tuple[str, ...] | None = None) -> Dict[str, List[tuple[int, int]]]:
         """Return and clear pending sparse updates since the last consume."""
-        with self._lock:
+        with self.transaction:
             selected = names if names is not None else tuple(self._dirty_updates.keys())
             consumed: Dict[str, List[tuple[int, int]]] = {}
             for name in selected:
@@ -208,7 +212,7 @@ class RegisterStore:
         value = int(pinmap.hash) & 0xFFFFFFFF
         lo = value & 0xFFFF
         hi = (value >> 16) & 0xFFFF
-        with self._lock:
+        with self.transaction:
             idx0 = pin.input_regs.start
             idx1 = idx0 + 1
             if self.input_regs[idx0] != lo:

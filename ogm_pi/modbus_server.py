@@ -19,6 +19,7 @@ import sys
 import threading
 import termios
 import time
+from contextlib import nullcontext
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set
 
 from .pinmap import PinMap, PinRecord
@@ -1071,12 +1072,8 @@ class LibModbusBackend(ModbusBackend):
                 if 0 <= idx < len(shadow):
                     shadow[idx] = int(value)
 
-    def _apply_master_write_updates(self, request: bytes) -> None:
-        if self._adapter is None:
-            return
-
-        touched = _extract_write_spans(request)
-        if not touched:
+    def _apply_master_write_updates(self, touched: Dict[str, List[tuple[int, int]]]) -> None:
+        if self._adapter is None or not touched:
             return
 
         updates: Dict[str, List[tuple[int, int]]] = {}
@@ -1091,12 +1088,12 @@ class LibModbusBackend(ModbusBackend):
         if not updates:
             return
 
-        events: List[Dict[str, Any]] = []
-        if self._event_sink is not None:
-            events = self._tracker.events_from_updates(updates, self._shadow)
-            if events:
-                self._event_sink(events)
-        self._store.apply_index_updates(updates, track_dirty=False)
+        with self._store.transaction:
+            self._store.apply_index_updates(updates, track_dirty=False)
+            if self._event_sink is not None:
+                events = self._tracker.events_from_updates(updates, self._shadow)
+                if events:
+                    self._event_sink(events)
 
     def _handle_fatal_error(self, exc: Exception) -> None:
         self._stop_event.set()
@@ -1136,14 +1133,17 @@ class LibModbusBackend(ModbusBackend):
                 if req_len <= 0:
                     continue
 
-                # Bring libmodbus mapping up to date right before replying.
-                self._sync_store_to_mapping()
-                reply_start = time.monotonic_ns() if self._capture is not None else 0
-                if self._capture is not None:
-                    self._capture.record("reply_start", request=request, sync_end_ns=reply_start)
-                result = self._adapter.reply(req_len)
-                reply_end = time.monotonic_ns() if self._capture is not None else 0
-                self._apply_master_write_updates(request)
+                touched = _extract_write_spans(request)
+                # Keep an IPC write or a reset from changing the mapping's inputs
+                # during a master write. Reads and idle serial waits need no writer lock.
+                with self._store.event_writer if touched else nullcontext():
+                    self._sync_store_to_mapping()
+                    reply_start = time.monotonic_ns() if self._capture is not None else 0
+                    if self._capture is not None:
+                        self._capture.record("reply_start", request=request, sync_end_ns=reply_start)
+                    result = self._adapter.reply(req_len)
+                    reply_end = time.monotonic_ns() if self._capture is not None else 0
+                    self._apply_master_write_updates(touched)
                 if self._capture is not None:
                     self._capture.transaction(request, self._adapter._capture_read_ns,
                                               self._adapter._capture_accepted_ns,
