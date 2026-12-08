@@ -124,5 +124,8 @@ coordinated observability task branch.
 
 - No Modbus registers, pinmaps, IPC protocol, application behavior, or
   ThingsBoard credentials are changed by this client work.
-- Future Modbus-network health is represented only through generic central
-  registry/capability contracts in the PIO plan.
+- The central master/router upgrade supplies the Modbus catalogue and basic
+  observations while this Pi still runs its field software. When enabling Pi
+  collection later, bind its journal and OS health to the existing local node.
+  The Pi client can also use its approved standalone identity off the Modbus
+  network. The central contract is in the PIO implementation plan, section 10.
