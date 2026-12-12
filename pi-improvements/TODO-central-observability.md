@@ -120,6 +120,25 @@ coordinated observability task branch.
 - [ ] Update `tuning_sd_card_improvements.md` and the main README only after the
       tested commands and defaults are final.
 
+## Pi identity alongside slave v6
+
+Follow the [slave v6 identification contract](https://github.com/Cybergrany/OpenGameMaster_pio/blob/agent/rpi-observability-plan-4c8e/docs/slave-v6.md)
+when presenting a Pi alongside MCU devices on the deployed `dec-3-verify`
+master. The v5 USB session and the Pi's Modbus layout are separate contracts.
+
+- [ ] Keep existing Pi maps unchanged during the central and collector
+      upgrades. Preserve the 15-word runtime block and its version, protected
+      timestamps, hash and all subsequent application inputs. In particular,
+      the pizza Pi maps declare stats before other input registers.
+- [ ] Bind collector, runtime package and application versions to the same
+      authorized logical node. Keep their source and observation time distinct
+      from a BuildTools firmware ID. Report an unavailable MCU build as unknown
+      even after a successful Pi deployment or collector enrollment.
+- [ ] Test an unchanged Pi behind an upgraded bridge alongside a v6 child.
+      Verify zero identity reads for the Pi, stable child slots, identical
+      pin addresses and unchanged UUID/history with ThingsBoard disconnected.
+      Verify that restore-last restores the recorded package and pinmap.
+
 ## Explicitly out of scope
 
 - No Modbus registers, pinmaps, IPC protocol, application behavior, or
