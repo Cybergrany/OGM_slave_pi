@@ -34,10 +34,12 @@ for enrolment, rollout and recovery.
 - [ ] Consume an approved generated fleet/enrolment binding from the current
       assembled stack; do not create a USB runtime or a ThingsBoard identity.
 - [ ] Preserve private identity material without distributing TB tokens to Pis.
-- [ ] Replace the basic `ForwardToSyslog`/`imuxsock` projection with a reviewed
-      rsyslog `imjournal` input and bounded TCP forward action.
-- [ ] Whitelist stable device ID, hostname, device/receive time, boot ID,
-      systemd unit, syslog identifier, PID, facility, priority, and message.
+- [ ] Verify the actual `imjournal` output before choosing the single
+      bounded TCP path. Prove a stable opaque entry ID across retries or
+      use a cursor-capable reader as described in the [log contract](https://github.com/Cybergrany/OpenGameMaster_pio/blob/agent/rpi-observability-plan-4c8e/docs/ogm-database-design.md#logs).
+      The local resume file alone cannot prove identity to the receiver.
+- [ ] Allowlist stable device ID, hostname, device/receive time, boot ID,
+      entry ID, unit, syslog identifier, PID, facility, priority and message.
 - [ ] Explicitly reject `_CMDLINE`, process environment, credentials, and
       unrestricted journal metadata.
 - [ ] Keep cursor/queue state under `/run`; do not configure an SD-card spool.
@@ -69,8 +71,9 @@ for enrolment, rollout and recovery.
       collector reachability.
 - [ ] Treat missing platform-specific metrics as unavailable, not healthy zero.
 - [ ] Avoid persistent writes per sample.
-- [ ] Keep health independent of the central log DB; receiver snapshot and
-      host publication continue to use the existing bounded health pipeline.
+- [ ] Keep the receiver's current snapshot available during DB failure.
+      Store approved measurements once. The receiver must not also persist
+      the health envelope as a journal event.
 - [ ] Preserve separately installed `ups-shutdown` services and GPIO ownership;
       optionally read bounded status, without changing UPS behavior or adding
       UPS installation to this scope.
@@ -114,7 +117,9 @@ for enrolment, rollout and recovery.
 - [ ] Shell syntax/static checks for every changed script.
 - [ ] Fixture-root tests for maintenance ownership, writable/protected states,
       collection enable/disable/leave, config idempotence, and rollback.
-- [ ] Rsyslog configuration syntax and local structured-message tests.
+- [ ] Test forwarding syntax and structured records. Verify retry across
+      midnight, source restart, two identical messages with distinct IDs
+      and rejection of conflicting content under a repeated ID.
 - [ ] Queue saturation, collector outage, malformed response, and power-loss
       recovery tests.
 - [ ] Physical canary validation on writable-root and OverlayFS Pis.
