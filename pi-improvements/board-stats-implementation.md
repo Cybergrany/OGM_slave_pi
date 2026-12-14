@@ -119,9 +119,11 @@ require a collision check and named decoding in the paired master and host.
 - Commission the paired host/master first with verified Pi node bindings.
   Treat version 1 Pi errors as uninstrumented, keep its raw capped memory
   out of numerical history and label its clock as daemon time. A bridge
-  may still contribute genuine overlay faults. Roll the corrected package
-  through one Pi, verify observed revision, counters, service and OS clocks
-  and prove restore-last. Old readings retain their original semantics.
+  may still contribute genuine overlay faults. Rehearse the deployer
+  and restore on a test Pi first. On one writable Pi with collection
+  off, verify revision, counters, service and OS clocks. Restore the
+  original package and pinmap. Reapply the correction before enabling
+  collection. Old readings retain their original semantics.
   Unknown or mismatched profiles raise a diagnostic. No speculative decoder
   or automatic downgrade. Do not require a collector for corrected Modbus data.
 - Run the [golden example](https://github.com/Cybergrany/OpenGameMaster_pio/blob/agent/rpi-observability-plan-4c8e/docs/examples/ogm-health-history.example.yaml)
