@@ -34,10 +34,10 @@ for enrolment, rollout and recovery.
 - [ ] Consume an approved generated fleet/enrolment binding from the current
       assembled stack; do not create a USB runtime or a ThingsBoard identity.
 - [ ] Preserve private identity material without distributing TB tokens to Pis.
-- [ ] Verify the actual `imjournal` output before choosing the single
-      bounded TCP path. Prove a stable opaque entry ID across retries or
-      use a cursor-capable reader as described in the [log contract](https://github.com/Cybergrany/OpenGameMaster_pio/blob/agent/rpi-observability-plan-4c8e/docs/ogm-database-design.md#logs).
-      The local resume file alone cannot prove identity to the receiver.
+- [ ] Use one bounded cursor-capable reader following the [log contract](https://github.com/Cybergrany/OpenGameMaster_pio/blob/agent/rpi-observability-plan-4c8e/docs/ogm-database-design.md#logs).
+      Forward one stable opaque journal ID with each event. Verify retries
+      and restart before enabling collection. A missing stable ID blocks
+      enrolment with a reason. No automatic alternate reader.
 - [ ] Allowlist stable device ID, hostname, device/receive time, boot ID,
       entry ID, unit, syslog identifier, PID, facility, priority and message.
 - [ ] Explicitly reject `_CMDLINE`, process environment, credentials, and
@@ -88,7 +88,8 @@ for enrolment, rollout and recovery.
 - [ ] Back up each managed file and provide exact rollback/status output.
 - [ ] Return whether a reboot or NetworkManager restart is required without
       performing it when invoked by the deployer.
-- [ ] Preserve the Raspberry Pi OS Trixie fallback validation path.
+- [ ] Validate the existing Raspberry Pi OS Trixie Netplan requirements in
+      preflight. Only apply the detected supported platform configuration.
 - [ ] Verify power-save, roam-off, autoconnect, active profile, address, default
       route, DNS, and collector reachability after reboot.
 - [ ] Add fixture tests proving a failed Trixie preflight leaves no partial
@@ -96,15 +97,14 @@ for enrolment, rollout and recovery.
 
 ## Canonical collector transition
 
-- [ ] Document the Compose collector as the preferred deployment.
+- [ ] Document the Compose collector as the single central destination.
 - [ ] Detect an existing host-native `setup-rpi-log-server.sh` listener before
       Compose binds the configured port.
 - [ ] Provide explicit verify/export/disable guidance for the old file collector;
       never silently delete its logs or firewall rules.
-- [ ] Correct the existing documentation mismatch where the host-native script
-      promises per-device size/free-space enforcement it does not implement.
-- [ ] Keep the legacy script usable for intentionally database-free sites or
-      mark it clearly deprecated after an accepted migration path exists.
+- [ ] Correct the old host-native documentation about per-device size and
+      free-space limits. Document that collector as a migration source only.
+      Keep it outside the managed release. Never restart it on receiver loss.
 
 ## Tests and documentation
 
@@ -120,8 +120,10 @@ for enrolment, rollout and recovery.
 - [ ] Test forwarding syntax and structured records. Verify retry across
       midnight, source restart, two identical messages with distinct IDs
       and rejection of conflicting content under a repeated ID.
-- [ ] Queue saturation, collector outage, malformed response, and power-loss
-      recovery tests.
+- [ ] Test simultaneous power restoration, jittered reconnection,
+      per-source fairness, queue saturation, malformed input, receiver
+      outage and recovery during the [combined commissioning test](https://github.com/Cybergrany/OpenGameMaster_pio/blob/agent/rpi-observability-plan-4c8e/docs/ogm-architecture-review.md#combined-acceptance-test).
+      Keep journal loss visible. Verify no SD spool or effect on gameplay.
 - [ ] Physical canary validation on writable-root and OverlayFS Pis.
 - [ ] Measure ongoing SD writes before/after under normal runtime and outage.
 - [ ] Update `tuning_sd_card_improvements.md` and the main README only after the
