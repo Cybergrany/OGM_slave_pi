@@ -1,6 +1,7 @@
 # TODO: SD-Card, Journal, Health, and Wi-Fi Client Work
 
-Status: implementation backlog, refreshed 2026-09-14 against Pi main `8d7a57f`.
+Implementation backlog. The [Pi producer review](board-stats-implementation.md)
+uses Pi main `d2194fe`. Earlier deployment work was reviewed at `8d7a57f`.
 The [local runtime upgrade](https://github.com/Cybergrany/OpenGameMaster_pio/blob/agent/rpi-observability-plan-4c8e/docs/ogm-local-runtime-upgrade.md) reviewed on 2026-12-14
 keeps host monitoring and System Info in PIO. Pi clients send journals and
 health through a single LAN receiver. Any TB export is downstream on the host.
@@ -70,6 +71,10 @@ for enrolment, rollout and recovery.
       disk/free space, journal/forwarder drops, deployment version/result, and
       collector reachability.
 - [ ] Treat missing platform-specific metrics as unavailable, not healthy zero.
+- [ ] Record proven OS boot-ID changes separately from Modbus daemon
+      restarts, application restarts and board resets. Verify collector
+      restart alone produces no counts. Coordinate available-memory source
+      ownership at commissioning. A lost collector leaves a visible gap.
 - [ ] Avoid persistent writes per sample.
 - [ ] Keep the receiver's current snapshot available during DB failure.
       Store approved measurements once. The receiver must not also persist
@@ -136,8 +141,8 @@ when presenting a Pi alongside MCU devices on the deployed `dec-3-verify`
 master. The v5 USB session and the Pi's Modbus layout are separate contracts.
 
 - [ ] Keep existing Pi maps unchanged during the central and collector
-      upgrades. Preserve the 15-word runtime block and its version, protected
-      timestamps, hash and all subsequent application inputs. In particular,
+      upgrades. Preserve the 15 positions, protected timestamps, hash
+      and all subsequent application inputs. In particular,
       the pizza Pi maps declare stats before other input registers.
 - [ ] Bind collector, runtime package and application versions to the same
       authorized logical node. Keep their source and observation time distinct
@@ -148,12 +153,25 @@ master. The v5 USB session and the Pi's Modbus layout are separate contracts.
       pin addresses and unchanged UUID/history with ThingsBoard disconnected.
       Verify that restore-last restores the recorded package and pinmap.
 
-## Explicitly out of scope
+## Correct the Pi stats producer
 
-- No Modbus registers, pinmaps, IPC protocol, application behavior, or
-  ThingsBoard credentials are changed by this client work.
-- The central master/router upgrade supplies the Modbus catalogue and basic
-  observations while this Pi still runs its field software. When enabling Pi
+- [ ] Implement the [fixed-width Pi correction](board-stats-implementation.md)
+      on the current Pi daemon. Apply the new semantics only through a
+      verified package update. Keep this independent of OS collection.
+- [ ] Replace clipped KiB and constant fault fields. Ship one shared source
+      for parser, overflow and backend errors. Label the daemon clock.
+      Test word order, CRCs, saturation, concurrent reset and exact restore.
+- [ ] Verify the paired host recognises `0x5001` and the agreed fault codes.
+      Keep legacy readings visibly limited. Never change the bridge marker
+      or count a daemon restart as an OS reboot.
+
+## Scope boundaries
+
+- Preserve pin layout, register lengths, application behaviour and IPC.
+  The Pi correction explicitly changes the version and measurement semantics.
+  No ThingsBoard credentials belong on the Pi.
+- The paired master and host supply the catalogue and communication history
+  while this Pi still runs field software. When enabling Pi
   collection later, bind its journal and OS health to the existing local node.
   The Pi client can also use its approved standalone identity off the Modbus
   network. The central contract is in the PIO implementation plan, section 10.
