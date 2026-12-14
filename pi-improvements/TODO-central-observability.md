@@ -1,13 +1,12 @@
 # TODO: SD-Card, Journal, Health, and Wi-Fi Client Work
 
 Status: implementation backlog, refreshed 2026-09-14 against Pi main `8d7a57f`.
-The named SD/Wi-Fi scripts are unchanged since the original plan. This remains
-client work; host monitoring, `ogm_health` publishing and System Info already
-exist in PIO main `ed97bce4` and must be extended rather than duplicated.
+The [local runtime upgrade](https://github.com/Cybergrany/OpenGameMaster_pio/blob/agent/rpi-observability-plan-4c8e/docs/ogm-local-runtime-upgrade.md) reviewed on 2026-12-14
+keeps host monitoring and System Info in PIO. Pi clients send journals and
+health through a single LAN receiver. Any TB export is downstream on the host.
 
-Cross-repository source of truth:
-`OpenGameMaster_pio/docs/rpi-observability-implementation-plan.md` on the
-coordinated observability task branch.
+See the [coordinated plan](https://github.com/Cybergrany/OpenGameMaster_pio/blob/agent/rpi-observability-plan-4c8e/docs/rpi-observability-implementation-plan.md)
+for enrolment, rollout and recovery.
 
 ## Refactor `sd_card_improvements.sh`
 
@@ -59,8 +58,9 @@ coordinated observability task branch.
 - [ ] Match existing health names/units where appropriate and carry actual
       sample time, boot/source epoch and freshness; do not label stale samples
       with a fresh send timestamp.
-- [ ] Define compatibility with the existing `ogm_health` snapshot/publisher
-      extension and its global/per-device key and byte budgets.
+- [ ] Reuse `ogm_health_v1_` units and keys where applicable. Keep the host
+      snapshot within global and per-device budgets. Do not start a second
+      sampler, SDK or delivery queue for TB.
 - [ ] Add systemd service/timer units at a low configurable cadence.
 - [ ] Emit through journald so health uses the same bounded forwarding path.
 - [ ] Collect uptime/boot ID, OverlayFS/boot/maintenance state, service/socket/app
@@ -105,8 +105,10 @@ coordinated observability task branch.
 
 ## Tests and documentation
 
-- [ ] Verify client enrolment, boot/replay/clock-skew handling and approved
-      ThingsBoard child identity through the existing authenticated console.
+- [ ] Verify enrolment, boot/replay/clock-skew handling and stable local
+      identity in the authenticated Console with no TB services. When export
+      exists, compare Pi sample counts and forwarded bytes with it on, off
+      and stalled under identical input.
 - [ ] Snapshot mutable OverlayFS data before any reboot that would discard it;
       preserve maintenance ownership and coordinate with the deployer transaction.
 - [ ] Shell syntax/static checks for every changed script.
