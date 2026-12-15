@@ -320,6 +320,7 @@ class InputDigital(PinHandler):
         self._primed = False
         self._sample_high = False
         self._stable_high = False
+        self._press_seq = 0
         self._reported_high = False
         self._pending_valid = False
         self._pending_high = False
@@ -373,39 +374,38 @@ class InputDigital(PinHandler):
     def update(self, now: float) -> None:
         if self._line is None:
             return
-        if not self._timed:
-            self.di.set(self._sample_input())
-            return
         if not self._primed:
             self._prime_state(now)
             return
 
         raw_high = self._sample_input()
-        if self._debounce_ms > 0:
-            if raw_high != self._sample_high:
-                self._sample_high = raw_high
-                self._sample_changed_at = now
-
-            if raw_high != self._stable_high:
-                # Rising edges require stable time. Release follows immediately.
-                if not raw_high or self._elapsed_ms(now, self._sample_changed_at) >= self._debounce_ms:
-                    self._stable_high = raw_high
-                    self._request_reported_state(raw_high, now)
-            self._apply_pending_if_ready(now)
-            return
+        if self._debounce_ms > 0 and raw_high != self._sample_high:
+            self._sample_high = raw_high
+            self._sample_changed_at = now
 
         if raw_high != self._stable_high:
-            self._stable_high = raw_high
-            self._request_reported_state(raw_high, now)
+            # Rising edges require stable time. Release follows immediately.
+            if (not raw_high or not self._debounce_ms
+                    or self._elapsed_ms(now, self._sample_changed_at) >= self._debounce_ms):
+                with self.store.transaction:
+                    self._stable_high = raw_high
+                    if raw_high:
+                        self._press_seq += 1
+                    self._request_reported_state(raw_high, now)
+        elif not self._timed:
+            # Untimed pins reassert the physical level even after an IPC write.
+            self.di.set(raw_high)
         self._apply_pending_if_ready(now)
 
     def reset(self) -> None:
-        if self._line is None:
-            return
-        if not self._timed:
-            self.di.set(self._sample_input())
-            return
-        self._prime_state(time.monotonic())
+        if self._line is not None:
+            self._prime_state(time.monotonic())
+
+    def local_sample(self) -> Optional[Dict[str, Any]]:
+        """Called inside the IPC snapshot transaction. Priming is not a press."""
+        if not self._primed:
+            return None
+        return {"stable_high": self._stable_high, "press_seq": self._press_seq}
 
     def claimed_lines(self) -> List[int]:
         if self._line is None:
@@ -422,15 +422,16 @@ class InputDigital(PinHandler):
 
     def _prime_state(self, now: float) -> None:
         raw_high = self._sample_input()
-        self._primed = True
-        self._sample_high = raw_high
-        self._stable_high = raw_high
-        self._reported_high = raw_high
-        self._pending_valid = False
-        self._pending_high = False
-        self._sample_changed_at = now
-        self._reported_changed_at = now
-        self.di.set(raw_high)
+        with self.store.transaction:
+            self._primed = True
+            self._sample_high = raw_high
+            self._stable_high = raw_high
+            self._reported_high = raw_high
+            self._pending_valid = False
+            self._pending_high = False
+            self._sample_changed_at = now
+            self._reported_changed_at = now
+            self.di.set(raw_high)
 
     def _set_reported_state(self, high: bool, now: float) -> None:
         self._reported_high = high
@@ -749,7 +750,12 @@ class PinRuntime:
             LOGGER.info("Loaded %s custom metric pin binding(s)", len(custom_metrics))
             self._metric_input_regs.update(custom_metrics)
         self._build_handlers()
+        self._digital_inputs = {h.pin.name: h for h in self._handlers if isinstance(h, InputDigital)}
         self._claim_handler_lines()
+
+    def local_input(self, name: str) -> Optional[Dict[str, Any]]:
+        handler = self._digital_inputs.get(name)
+        return handler.local_sample() if handler is not None else None
 
     def _build_handlers(self) -> None:
         for pin in self.pinmap.pins:

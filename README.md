@@ -214,6 +214,15 @@ interrupting that client. An evicted matching event returns
 `replay_unavailable`. Board resets match every subscription that requests
 them, regardless of pin names or register types.
 
+Apps that need physical controls can add `"include_local_inputs": true` to
+`get_many`. A primed `INPUT_DIGITAL` item then also contains, for example,
+`"local_input": {"stable_high": false, "press_seq": 3}`. The level includes
+polarity and debounce, before either latch. The counter increments on each
+accepted press during this daemon's lifetime. Priming and board reset do
+not synthesize presses. Baseline it on startup and after interruptions.
+This snapshot uses the usual pin read permissions. Register `values`,
+Modbus reads and the subscription cursor are unchanged.
+
 `get` can include `since` to check for master-originated changes:
 ```bash
 printf '{"id":2,"cmd":"get","name":"LightRelay","since":40}\n' | socat - UNIX-CONNECT:/run/ogm_pi.sock

@@ -677,6 +677,8 @@ def main() -> int:
         event_sink=server.publish_events,
     )
 
+    server.set_local_input_reader(runtime.local_input)
+
     app_supervisors = MultiAppSupervisor({})
     app_metas: list[dict[str, object]] = []
     try:

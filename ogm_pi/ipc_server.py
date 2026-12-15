@@ -188,6 +188,7 @@ class IPCServer:
         self._resolver = resolver or PinResolver(pinmap)
         self._gpio = gpio
         self._gpio_claims = gpio_claims
+        self._local_input_reader: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None
         self._app_reload_cb = app_reload_cb
         self._app_identity_cb = app_identity_cb
         self._app_access_policy = app_access_policy
@@ -206,6 +207,9 @@ class IPCServer:
         self._evicted_changes: Dict[tuple[Optional[str], str], int] = {}
         self._startup_error: Optional[str] = None
         self._startup_error_lock = threading.Lock()
+
+    def set_local_input_reader(self, reader: Callable[[str], Optional[Dict[str, Any]]]) -> None:
+        self._local_input_reader = reader
 
     def set_app_reload_handler(self, callback: Optional[Callable[[Optional[str]], Dict[str, Any]]]) -> None:
         self._app_reload_cb = callback
@@ -577,13 +581,19 @@ class IPCServer:
     def _get_many(self, raw_handles: Any, *, request: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         if not isinstance(raw_handles, list):
             raise ValueError("handles must be a list")
+        read_input = self._local_input_reader if request and request.get("include_local_inputs") is True else None
         with self._store.transaction:
             items = []
             for raw in raw_handles:
                 handle = self._coerce_handle(raw)
                 self._ensure_app_pin_access(request, handle, write=False)
                 pin = self._resolver.pin_for_handle(handle)
-                items.append({"handle": handle, "name": pin.name, "values": self._store.get_pin(pin)})
+                item = {"handle": handle, "name": pin.name, "values": self._store.get_pin(pin)}
+                if read_input is not None and pin.type == "INPUT_DIGITAL":
+                    sample = read_input(pin.name)
+                    if sample is not None:
+                        item["local_input"] = sample
+                items.append(item)
             return {"items": items, "ipc_seq": self._ipc_seq}
 
     def _set_many(self, raw_writes: Any, *, request: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
